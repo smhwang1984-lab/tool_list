@@ -426,7 +426,8 @@ M30
         combo = dialog.resolution_combo
         model = combo.model()
         keys = [combo.itemData(i) for i in range(combo.count())]
-        self.assertEqual(keys, [None, *w.SIM_RES_CPU_KEYS, None, *w.SIM_RES_GPU_KEYS])
+        # v2.9.0: 초고정밀 엔진(솔리드) 묶음이 맨 뒤에 붙는다
+        self.assertEqual(keys, [None, *w.SIM_RES_CPU_KEYS, None, *w.SIM_RES_GPU_KEYS, None, *w.SIM_RES_MESH_KEYS])
         for i, key in enumerate(keys):
             enabled = model.item(i).isEnabled()
             if key is None or key in w.SIM_RES_GPU_KEYS:

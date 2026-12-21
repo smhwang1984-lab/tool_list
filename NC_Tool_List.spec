@@ -43,6 +43,8 @@ viewer_hiddenimports = [
     'nc_sim3d',
     # v2.8.0: 고해상도 GPU 형상 엔진(ModernGL). moderngl이 없으면 앱은 CPU 엔진으로 동작한다.
     'nc_sim_gpu', 'nc_sim_gpu_ref', 'moderngl', 'moderngl.mgl', 'glcontext', 'glcontext.wgl', 'glcontext.empty', '_moderngl',
+    # v2.9.0: 초고정밀 형상 엔진(솔리드 불리언, 오픈소스 Manifold). manifold3d가 없으면 그 항목만 흐리게 둔다.
+    'nc_sim_mesh', 'manifold3d',
     'nc_tool_marker',
     # v2.1.0: 선반 인서트·홀더 ISO 규격표와 툴리스트 자동 입력(순수 파이썬, Qt 비의존).
     'lathe_insert_spec',

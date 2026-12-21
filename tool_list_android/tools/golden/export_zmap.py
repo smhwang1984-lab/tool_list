@@ -143,6 +143,47 @@ def main(argv):
             f.write(stock.occ.tobytes())
             f.write(stock.col.tobytes())
         print(name, 'voxel', meta['shape'], 'removed', meta['removed'], 'engine', meta['engine'])
+    # ---- 원본 v2.9.0 / 안드로이드 v2.3.0: 초고정밀 엔진(솔리드, nc_sim_mesh.MeshStock) ----
+    # 부피·공구 색별 표면적·급속 경고를 남긴다(삼각형 배치는 계산 묶음 크기에 따라 달라질 수 있어 비교하지 않는다).
+    import nc_sim_mesh
+    out_mesh = ROOT / 'tests' / 'golden' / 'mesh'      # 기존 zmap 골든 목록과 섞이지 않게 따로 둔다
+    out_mesh.mkdir(parents=True, exist_ok=True)
+    for old in out_mesh.glob('*'):
+        old.unlink()
+    for name, machine, limit in [('zmap3_plain.nc', M3, 400), ('O3210_excerpt.nc', M3, 300), ('5ax_A_To_C.nc', M5A, 120)]:
+        raw = (FIXTURES / name).read_bytes()
+        try:
+            text = raw.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            text = raw.decode('cp949', errors='replace')
+        lines = text.splitlines()[:MAX_LINES]
+        viewer.current_machine_type = machine
+        viewer.last_render_signature = None
+        viewer.process_nc_lines(lines)
+        viewer.tool_shape_map = fake_shape_map()
+        viewer._rebuild_sim_nodes()
+        seg = viewer.sim_seg
+        bounds = viewer.toolpath_bounds(margin=MARGIN)
+        n = min(limit, len(seg['seq1']))
+        tilted = viewer.sim_engine == '3d'
+        stock = nc_sim_mesh.MeshStock(bounds, tall_tools=not tilted)
+        extra = {'axes0': seg['axis0'][:n], 'axes1': seg['axis1'][:n]} if tilted else {}
+        stock.cut_batch(seg['p0'][:n], seg['p1'][:n], viewer._sim_tools, seg['slot'][:n], seg['rapid'][:n],
+                        seg['color'][:n], src_lines=seg['src'][:n], seqs=seg['seq1'][:n], **extra)
+        areas = {}
+        for V, F, cids in stock._raw_tiles():
+            keep = stock._seam_mask(V, F)
+            tri = V[F[keep]]
+            area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+            for cid, a in zip(cids[keep].tolist(), area.tolist()):
+                areas[str(cid)] = areas.get(str(cid), 0.0) + a
+        meta = {'file': name, 'machine': machine, 'specs': nc_sim_clean(viewer.machine_specs.get(machine, {})),
+                'bounds': {k: list(v) for k, v in bounds.items()}, 'limit': n, 'tilted': tilted,
+                'tiles': len(stock.tiles), 'volume': stock.volume(), 'color_area': areas,
+                'cut_count': stock.cut_count, 'rapid_warnings': [[a, b] for a, b in stock.rapid_cut_warnings]}
+        stem = Path(name).stem + '__mesh'
+        (out_mesh / (stem + '.json')).write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+        print(name, 'mesh volume', round(meta['volume'], 4), 'tris', stock.triangle_count(), 'tilted', tilted)
     return 0
 
 

@@ -54,6 +54,7 @@ import nc_tool_marker
 import nc_sim
 import nc_sim3d
 import nc_sim_gpu
+import nc_sim_mesh
 import nc_sim_surface
 import nc_lathe_sim
 import ui_icons
@@ -2446,6 +2447,10 @@ class _SimJob:
                     extra = {}
                     if getattr(self.stock, 'is_voxel', False):
                         extra = {'axes0': seg['axis0'][a:b], 'axes1': seg['axis1'][a:b]}
+                    elif getattr(self.stock, 'wants_axes', False) and 'axis0' in seg:
+                        # v2.9.0 초고정밀 엔진: 경사면/5축 프로그램일 때만 공구 축을 넘긴다(3축은 +Z)
+                        if bool(np.any(seg['tilt'][a:b])):
+                            extra = {'axes0': seg['axis0'][a:b], 'axes1': seg['axis1'][a:b]}
                     elif getattr(self.stock, 'is_lathe', False):
                         extra = {'thread_pitch': seg['thread_pitch'][a:b],
                                  'thread_height': seg['thread_height'][a:b]}
@@ -2489,6 +2494,17 @@ SIM_RES_CPU_KEYS = ('자동', '0.05', '0.1', '0.2', '0.5', '1.0')
 SIM_RES_GPU_KEYS = ('gpu:auto', 'gpu:2048', 'gpu:4096', 'gpu:8192', 'gpu:max')
 SIM_RES_GROUP_CPU = '기본 엔진 · CPU'
 SIM_RES_GROUP_GPU = '고해상도 엔진 · GPU'
+# v2.9.0 초고정밀 엔진(nc_sim_mesh.MeshStock): 격자 없이 솔리드 불리언(오픈소스 Manifold)으로 깎는다.
+# 기존 두 엔진은 그대로 두고 묶음 하나를 더 붙인다. 저장 키는 'mesh:ultra'.
+SIM_RES_MESH_KEYS = (nc_sim_mesh.ENGINE_KEY,)
+SIM_RES_GROUP_MESH = '초고정밀 엔진 · 솔리드'
+
+
+def mesh_engine_available():
+    try:
+        return bool(nc_sim_mesh.mesh_engine_available())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def sim_resolution_label(key):
@@ -2499,6 +2515,8 @@ def sim_resolution_label(key):
         return '자동 (그래픽 메모리에 맞춤)'
     if key == 'gpu:max':
         return '최고 (CAM 수준 · 목표 0.01 mm)'
+    if key == nc_sim_mesh.ENGINE_KEY:
+        return '초고정밀 (솔리드 · 오차 %.3g mm)' % nc_sim_mesh.MESH_CHORD_TOL
     if key.startswith('gpu:'):
         return '%s 칸' % key[4:]
     return '%s mm' % key
@@ -2513,12 +2531,16 @@ def normalize_resolution_key(key, gpu_available=None):
         return key
     if key in SIM_RES_GPU_KEYS and gpu_available:
         return key
+    if key in SIM_RES_MESH_KEYS and mesh_engine_available():
+        return key
     return '자동'
 
 
 def resolution_choice(key):
     """키 → (엔진, 값). 엔진은 'cpu' | 'gpu'. cpu의 값은 셀 크기(mm, 자동이면 None),
-    gpu의 값은 긴 변 칸 수(자동이면 None)."""
+    gpu의 값은 긴 변 칸 수(자동이면 None). v2.9.0: 'mesh:ultra' → ('mesh', 'ultra')."""
+    if key.startswith('mesh:'):
+        return 'mesh', key[5:]
     if key.startswith('gpu:'):
         tail = key[4:]
         if tail == 'max':
@@ -2876,7 +2898,17 @@ class StockDialog(QDialog):
         else:
             gpu_tip = ('고해상도 엔진(GPU): 지금은 쓸 수 없습니다 — %s.'
                        % (nc_sim_gpu.gpu_probe().get('reason') or 'OpenGL 3.3 이상의 그래픽카드가 필요합니다'))
-        combo.setToolTip('기본 엔진(CPU): 셀 크기(mm)로 고릅니다. 지금 쓰는 방식입니다.\n' + gpu_tip)
+        mesh_ok = mesh_engine_available()
+        add_header(SIM_RES_GROUP_MESH + ('' if mesh_ok else ' — 사용할 수 없음'))
+        for key in SIM_RES_MESH_KEYS:
+            combo.addItem(sim_resolution_label(key), key)
+            if not mesh_ok:
+                model.item(combo.count() - 1).setEnabled(False)
+        mesh_tip = ('초고정밀 엔진(솔리드): 격자 없이 공구가 쓸고 간 입체를 소재에서 빼는 방식(오픈소스 Manifold)입니다.\n'
+                    '상용 CAM 검증 프로그램처럼 벽·모서리·스캘럽이 셀 크기와 상관없이 정확합니다(공구 형상 오차 %.3g mm).\n'
+                    '이동이 많은 프로그램은 계산이 수 분 걸릴 수 있습니다.' % nc_sim_mesh.MESH_CHORD_TOL
+                    if mesh_ok else '초고정밀 엔진(솔리드): 지금은 쓸 수 없습니다 — %s.' % nc_sim_mesh.unavailable_reason())
+        combo.setToolTip('기본 엔진(CPU): 셀 크기(mm)로 고릅니다. 지금 쓰는 방식입니다.\n' + gpu_tip + '\n' + mesh_tip)
         self._set_resolution_key('자동')
 
     def _resolution_key(self):
@@ -2898,7 +2930,7 @@ class StockDialog(QDialog):
         고해상도 엔진은 키 문자열('gpu:4096' 등)."""
         key = self._resolution_key()
         engine, value = resolution_choice(key)
-        return value if engine == 'cpu' else key
+        return value if engine == 'cpu' else key      # gpu:..., mesh:ultra 는 키 그대로
 
     def _on_toolpath_toggled(self, checked):
         self.viewer.set_toolpath_visible(checked)
@@ -4648,6 +4680,9 @@ class NCViewerWidget(QWidget):
         if stock is None:
             return ''
         try:
+            if getattr(stock, 'engine_name', None) == 'mesh':
+                return '엔진 초고정밀(솔리드) · 공구 형상 오차 %.3g mm · 삼각형 %s개' % (
+                    nc_sim_mesh.MESH_CHORD_TOL, format(stock.triangle_count(), ','))
             if isinstance(stock, nc_sim_gpu.GpuZMapStock):
                 engine = 'GPU'
             elif hasattr(stock, 'nz'):
@@ -4702,7 +4737,17 @@ class NCViewerWidget(QWidget):
                 bounds = spec.bounds()
             else:
                 self.sim_zoom_region = {'X': tuple(bounds['X']), 'Y': tuple(bounds['Y'])}
-        if self.sim_engine == '3d':
+        use_mesh = resolution == nc_sim_mesh.ENGINE_KEY
+        if use_mesh and (zoom_region is not None or not mesh_engine_available()):
+            use_mesh = False
+            resolution = None           # 초고정밀을 못 쓰면 기본 엔진 자동으로
+        if use_mesh:
+            # v2.9.0 초고정밀 엔진 — 3축·경사면·5축 모두 같은 솔리드 엔진. 3축 프로그램은 Z-map처럼
+            # 공구 위쪽(생크)도 깎고, 경사면/5축 프로그램은 복셀 엔진처럼 날장(FL)까지만 깎는다.
+            self.sim_zoom_region = None
+            self.sim_resolution = nc_sim_mesh.MESH_CHORD_TOL
+            self.sim_stock = nc_sim_mesh.MeshStock(bounds, tall_tools=(self.sim_engine != '3d'))
+        elif self.sim_engine == '3d':
             # 경사면/5축 이동이 있는 프로그램 — 3D 복셀 소재. numba가 없으면(배포 exe)
             # 계산이 수십 배 느리므로 자동 해상도를 거칠게 잡는다.
             target = nc_sim3d.SIM3D_TARGET_VOXELS
@@ -4791,7 +4836,8 @@ class NCViewerWidget(QWidget):
 
     def can_quality_zoom(self):
         return (self.sim_stock_spec is not None and not self.is_lathe_mode() and self.sim_engine != '3d'
-                and self.sim_seg is not None)
+                and self.sim_seg is not None
+                and getattr(self.sim_stock, 'engine_name', None) != 'mesh')    # 초고정밀은 이미 셀이 없다
 
     def apply_quality_zoom(self, region=None):
         """v2.8.1(G8) 확대 고정밀: 보이는 영역(또는 region)만 더 작은 셀로 다시 계산한다. 성공하면 True."""

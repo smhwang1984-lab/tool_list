@@ -16,6 +16,7 @@ import { buildLatheMesh, LatheStock, latheAutoResolution, type LatheBounds, type
 import { buildTurnMillMesh, TurnMillStock, turnmillVoxelResolution } from './turnMillStock';
 import { buildLatheProgram, type LatheProgram } from './latheSegments';
 import type { LatheTool } from './latheTool';
+import { loadMeshModule, meshLoadError, meshModule, MeshStock } from './meshStock';
 
 const SNAPSHOT_MEMORY_BYTES = 200 * 1024 * 1024;
 const LIVE_MESH_INTERVAL_MS = 120;
@@ -45,13 +46,17 @@ export interface EngineStatus {
   gpu: boolean;
   /** 고해상도 엔진을 요청했지만 못 써서 기본 엔진으로 갔을 때의 이유(아니면 빈 글자) */
   gpuFallback: string;
+  /** v2.3.0(원본 v2.9.0): 초고정밀 엔진(솔리드)으로 깎고 있나 · 그 삼각형 수 · 못 쓸 때 이유 */
+  mesh: boolean;
+  meshTris: number;
+  meshError: string;
   /** 마지막으로 목표까지 다 깎은 target 요청 번호 (재생이 계산을 기다리게 하는 용도) */
   ack: number;
 }
 
 export type InMsg =
   | { t: 'program'; source: SimSource | null }
-  | { t: 'stock'; bounds: Bounds | LatheBounds | null; resolution: number | null; enabled: boolean; gpu?: { cells: number | null; zoom?: boolean; max?: boolean } | null }
+  | { t: 'stock'; bounds: Bounds | LatheBounds | null; resolution: number | null; enabled: boolean; gpu?: { cells: number | null; zoom?: boolean; max?: boolean } | null; mesh?: boolean }
   | { t: 'enabled'; on: boolean }
   | { t: 'live'; on: boolean }
   | { t: 'section'; m: SectionMode }
@@ -63,7 +68,7 @@ export type OutMsg =
   | { t: 'status'; status: EngineStatus }
   | { t: 'progress'; busy: boolean; pct: number };
 
-type AnyStock = ZMapStock | VoxelStock | LatheStock | TurnMillStock;
+type AnyStock = ZMapStock | VoxelStock | LatheStock | TurnMillStock | MeshStock;
 type Post = (m: OutMsg, transfer?: Transferable[]) => void;
 
 export class SimEngine {
@@ -73,6 +78,8 @@ export class SimEngine {
   private stockResolution: number | null = null;
   private gpuRequest: { cells: number | null; zoom?: boolean; max?: boolean } | null = null;
   private gpuFallback = '';
+  private meshRequest = false;
+  private meshError = '';
   private enabled = false;
   private section: SectionMode = '3q';
   private live = false;
@@ -94,7 +101,7 @@ export class SimEngine {
   handle(m: InMsg): void {
     switch (m.t) {
       case 'program': this.setProgram(m.source); break;
-      case 'stock': this.setStock(m.bounds, m.resolution, m.enabled, m.gpu ?? null); break;
+      case 'stock': this.setStock(m.bounds, m.resolution, m.enabled, m.gpu ?? null, !!m.mesh); break;
       case 'enabled': this.setEnabled(m.on); break;
       case 'live': this.live = m.on; break;
       case 'section':
@@ -118,6 +125,11 @@ export class SimEngine {
     }
     const sb = bounds as Bounds;
     if (!('X' in sb)) return null; // 선반 소재 사양인데 밀링 프로그램: 만들지 않는다
+    if (this.meshRequest) {
+      // 초고정밀 엔진: 3축은 Z-map처럼 생크까지, 경사면/5축은 복셀처럼 날장까지 깎는다(원본 MeshStock tall_tools)
+      const mm = meshModule();
+      if (mm) return new MeshStock(mm, sb, program?.engine !== 'voxel');
+    }
     if (program?.engine === 'voxel') return new VoxelStock(sb, res === null ? autoResolution3d(sb) : clampResolution3d(sb, res));
     if (this.gpuRequest) {
       const gs = this.gpuFactory?.(sb, resolutionForCells(sb, this.gpuRequest.max ? maxQualityCells(sb) : this.gpuRequest.cells ?? GPU_AUTO_CELLS, this.gpuRequest.zoom ? ZOOM_MIN_RESOLUTION : undefined)) ?? null;
@@ -128,6 +140,7 @@ export class SimEngine {
   }
 
   private static engineOf(s: AnyStock | null): string {
+    if (s instanceof MeshStock) return s.tallTools ? 'zmap' : 'voxel';
     return s instanceof TurnMillStock ? 'lathe3d' : s instanceof LatheStock ? 'lathe' : s instanceof VoxelStock ? 'voxel' : s ? 'zmap' : '';
   }
 
@@ -139,6 +152,7 @@ export class SimEngine {
       hasStock: !!s, busy: this.running, cells: s?.cellCount() ?? 0, nx: s?.nx ?? 0, ny: s?.ny ?? 0,
       nz: s instanceof VoxelStock || s instanceof TurnMillStock ? s.nz : 1, resolution: s?.resolution ?? 0, cutSegments: this.cutIdx,
       ack: this.ackId, gpu: isGpuStock(s), gpuFallback: this.gpuFallback,
+      mesh: s instanceof MeshStock, meshTris: s instanceof MeshStock ? s.triangleCount() : 0, meshError: this.meshError,
       rapidLines: s ? [...new Set(s.rapidWarnings.flatMap((w) => (w.src !== null ? [w.src] : [])))].sort((a, b) => a - b) : [],
     };
   }
@@ -158,7 +172,8 @@ export class SimEngine {
     }
     const live = this.live;
     let m: MeshData;
-    if (stock instanceof TurnMillStock) m = buildTurnMillMesh(stock, colorOf, live ? 50_000 : 150_000, this.section);
+    if (stock instanceof MeshStock) m = stock.buildMesh(colorOf);
+    else if (stock instanceof TurnMillStock) m = buildTurnMillMesh(stock, colorOf, live ? 50_000 : 150_000, this.section);
     else if (stock instanceof LatheStock) m = buildLatheMesh(stock, colorOf, live ? 300 : 500, this.section);
     else if (stock instanceof VoxelStock) {
       const vm = buildVoxelMesh(stock, live ? 50_000 : 150_000, true);
@@ -174,7 +189,7 @@ export class SimEngine {
   /** 엔진이 쥔 GPU 자원을 놓는다 */
   release(): void { this.disposeStock(); this.stock = null; }
 
-  private disposeStock(): void { if (isGpuStock(this.stock)) this.stock.dispose(); }
+  private disposeStock(): void { if (isGpuStock(this.stock) || this.stock instanceof MeshStock) this.stock.dispose(); }
 
   /** GPU 소재가 계산 도중 실패했을 때(공구 형상을 모름·문맥 손실 등) 기본 엔진으로 처음부터 다시 한다 */
   private fallBackToCpu(why: string): void {
@@ -209,7 +224,18 @@ export class SimEngine {
     else this.postStatus();
   }
 
-  private setStock(bounds: Bounds | LatheBounds | null, resolution: number | null, on: boolean, gpu: { cells: number | null; zoom?: boolean; max?: boolean } | null): void {
+  private setStock(bounds: Bounds | LatheBounds | null, resolution: number | null, on: boolean, gpu: { cells: number | null; zoom?: boolean; max?: boolean } | null, mesh = false): void {
+    if (mesh && !meshModule() && bounds) {
+      // 초고정밀 엔진 라이브러리(WebAssembly)를 처음 쓸 때 불러온 뒤 다시 정한다. 못 불러오면 기본 엔진으로.
+      this.meshError = '';
+      loadMeshModule().then(
+        () => this.setStock(bounds, resolution, on, gpu, true),
+        () => { this.meshError = `초고정밀 엔진을 불러오지 못했습니다: ${meshLoadError()}`; this.setStock(bounds, resolution, on, gpu, false); },
+      );
+      return;
+    }
+    this.meshRequest = mesh;
+    if (mesh) this.meshError = '';
     this.stockBounds = bounds;
     this.stockResolution = resolution;
     this.gpuRequest = gpu;
@@ -258,17 +284,21 @@ export class SimEngine {
         }
         if (this.cutIdx === want) break;
         const snapAt = program.snapPositions;
-        const bytes = stock.cellCount() * (stock instanceof VoxelStock || stock instanceof LatheStock || stock instanceof TurnMillStock ? 2 : 6);
+        const bytes = stock instanceof MeshStock ? stock.cellCount() * 60 + 64 : stock.cellCount() * (stock instanceof VoxelStock || stock instanceof LatheStock || stock instanceof TurnMillStock ? 2 : 6);
         if (!isGpuStock(stock) && snapAt.includes(this.cutIdx) && !this.snapshots.has(this.cutIdx) && this.snapBytes + bytes <= SNAPSHOT_MEMORY_BYTES) {
           this.snapshots.set(this.cutIdx, stock.snapshot());
           this.snapBytes += bytes;
         }
         // 3D 복셀·턴밀은 한 선분이 무거워 작게 나눈다(메시지를 받을 틈을 주기 위해서이기도 하다)
-        const chunk = stock instanceof VoxelStock || stock instanceof TurnMillStock ? 150 : isGpuStock(stock) ? stock.chunk : SIM_CHUNK_SEGMENTS;
+        const chunk = stock instanceof MeshStock ? 192 : stock instanceof VoxelStock || stock instanceof TurnMillStock ? 150 : isGpuStock(stock) ? stock.chunk : SIM_CHUNK_SEGMENTS;
         let end = Math.min(want, this.cutIdx + chunk);
         for (const pos of snapAt) if (pos > this.cutIdx && pos < end) { end = pos; break; }
         const from = this.cutIdx;
-        if (stock instanceof TurnMillStock) stock.cutRange(program as LatheProgram, from, end);
+        if (stock instanceof MeshStock) {
+          const sp = program as SimProgram;
+          const tilted = sp.engine === 'voxel';
+          stock.cutRange(sp.seg, sp.tools as never, from, end, tilted ? sp.axes0 : null, tilted ? sp.axes1 : null);
+        } else if (stock instanceof TurnMillStock) stock.cutRange(program as LatheProgram, from, end);
         else if (stock instanceof LatheStock) stock.cutRange(program.seg, program.tools as (LatheTool | null)[], from, end, { pitch: (program as LatheProgram).threadPitch, height: (program as LatheProgram).threadHeight });
         else if (stock instanceof VoxelStock) stock.cutRange(program.seg, program.tools as never, (program as SimProgram).axes0, (program as SimProgram).axes1, from, end);
         else {

@@ -13,12 +13,17 @@ export const RES_CPU_KEYS = ['자동', '0.05', '0.1', '0.2', '0.5', '1.0'] as co
 export const RES_GPU_KEYS = ['gpu:auto', 'gpu:2048', 'gpu:4096', 'gpu:max'] as const;
 export const RES_GROUP_CPU = '기본 엔진 · CPU';
 export const RES_GROUP_GPU = '고해상도 엔진 · GPU';
+// v2.3.0(원본 v2.9.0): 초고정밀 엔진(sim/meshStock.ts) — 격자 없이 솔리드 불리언(오픈소스 Manifold, WebAssembly)으로 깎는다.
+// 기존 두 엔진은 그대로 두고 묶음 하나를 더 붙인다. 라이브러리는 처음 고를 때 계산 스레드가 불러온다(못 부르면 기본 엔진).
+export const RES_MESH_KEYS = ['mesh:ultra'] as const;
+export const RES_GROUP_MESH = '초고정밀 엔진 · 솔리드';
 
 /** 목록에 보이는 글자 */
 export function resolutionLabel(key: string): string {
   if (key === '자동') return '자동';
   if (key === 'gpu:auto') return '자동 (그래픽 메모리에 맞춤)';
   if (key === 'gpu:max') return '최고 (CAM 수준 · 목표 0.01 mm)';
+  if (key === 'mesh:ultra') return '초고정밀 (솔리드 · 오차 0.005 mm)';
   if (key.startsWith('gpu:')) return `${key.slice(4)} 칸`;
   return `${key} mm`;
 }
@@ -28,13 +33,15 @@ export function normalizeResolutionKey(key: unknown, gpuAvailable: boolean = gpu
   const k = typeof key === 'string' ? key : '자동';
   if ((RES_CPU_KEYS as readonly string[]).includes(k)) return k;
   if (gpuAvailable && (RES_GPU_KEYS as readonly string[]).includes(k)) return k;
+  if ((RES_MESH_KEYS as readonly string[]).includes(k)) return k;
   return '자동';
 }
 
-export type ResolutionChoice = { engine: 'cpu'; value: number | null } | { engine: 'gpu'; value: number | null; max?: boolean };
+export type ResolutionChoice = { engine: 'cpu'; value: number | null } | { engine: 'gpu'; value: number | null; max?: boolean } | { engine: 'mesh'; value: null };
 
 /** 키 → 엔진과 값. cpu의 값은 셀 크기(mm, 자동이면 null), gpu의 값은 긴 변 칸 수(자동이면 null). */
 export function resolutionChoice(key: string): ResolutionChoice {
+  if (key.startsWith('mesh:')) return { engine: 'mesh', value: null };
   if (key.startsWith('gpu:')) {
     const tail = key.slice(4);
     if (tail === 'max') return { engine: 'gpu', value: null, max: true };
@@ -44,9 +51,10 @@ export function resolutionChoice(key: string): ResolutionChoice {
 }
 
 /** 소재 계산에 넘기는 해상도: 숫자 = CPU 셀 크기(mm), null = CPU 자동, { gpu } = 고해상도 엔진(긴 변 칸 수, null이면 자동) */
-export type SimResolution = number | null | { gpu: number | null; max?: boolean };
+export type SimResolution = number | null | { gpu: number | null; max?: boolean } | { mesh: true };
 
 export function simResolutionOf(key: string): SimResolution {
   const c = resolutionChoice(key);
+  if (c.engine === 'mesh') return { mesh: true };
   return c.engine === 'gpu' ? (c.max ? { gpu: null, max: true } : { gpu: c.value }) : c.value;
 }

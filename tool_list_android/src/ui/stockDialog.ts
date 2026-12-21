@@ -1,7 +1,7 @@
 // 소재(STOCK) 창 — 원본 StockDialog(밀링). T/W/L 치수 · 축 배정 · 기준 위치 · 추가 이동 · 해상도 · 형상 켜기.
 import { getPref, setPref } from '../platform/prefs';
 import {
-  RES_CPU_KEYS, RES_GPU_KEYS, RES_GROUP_CPU, RES_GROUP_GPU, gpuAvailability,
+  RES_CPU_KEYS, RES_GPU_KEYS, RES_GROUP_CPU, RES_GROUP_GPU, RES_GROUP_MESH, RES_MESH_KEYS, gpuAvailability,
   normalizeResolutionKey, resolutionLabel, simResolutionOf, type SimResolution,
 } from '../sim/resolutionKeys';
 import { AXES, DIM_KEYS, StockSpec, parseStockSizeComment, type Axis, type Bounds, type DimKey, type Reference } from '../sim/stock';
@@ -118,8 +118,10 @@ export function showStockDialog(ctx: StockDialogContext): void {
     group(RES_GROUP_CPU, RES_CPU_KEYS, false);
     const gpu = gpuAvailability();
     group(gpu.ok ? RES_GROUP_GPU : `${RES_GROUP_GPU} — 사용할 수 없음`, RES_GPU_KEYS, !gpu.ok);
+    group(RES_GROUP_MESH, RES_MESH_KEYS, false);
     resSelect.value = normalizeResolutionKey(s.resolution);
     resSelect.title = '기본 엔진(CPU): 셀 크기(mm)로 고릅니다.\n고해상도 엔진(GPU): 소재 긴 변의 칸 수로 고릅니다.'
+      + '\n초고정밀 엔진(솔리드): 격자 없이 공구가 쓸고 간 입체를 빼는 방식이라 벽·모서리가 정확합니다(공구 형상 오차 0.005 mm). 이동이 많으면 오래 걸립니다.'
       + (gpu.ok ? `\n그래픽: ${gpu.renderer || '확인됨'}` : `\nGPU 사용 불가: ${gpu.reason}`);
   }
   { const r = row('해상도', resSelect); r.classList.add('single'); body.append(r); }
@@ -169,8 +171,10 @@ export function showStockDialog(ctx: StockDialogContext): void {
     zoomBtn.disabled = !ctx.canZoom();
     zoomClearBtn.hidden = !st.zoom;
     const parts: string[] = [];
-    if (st.hasStock) parts.push(`${st.engine === 'voxel' ? '3D 복셀' : st.gpu ? 'Z-map(GPU)' : 'Z-map'} 격자 ${st.nx}×${st.ny}${st.engine === 'voxel' ? '×' + st.nz : ''} (${(st.cells / 1000).toFixed(0)}천 칸, 셀 ${+st.resolution.toPrecision(4)}mm)${st.zoom ? ' · 확대 고정밀' : ''} · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
+    if (st.hasStock && st.mesh) parts.push(`초고정밀(솔리드) · 공구 형상 오차 0.005mm · 삼각형 ${st.meshTris.toLocaleString()}개 · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
+    else if (st.hasStock) parts.push(`${st.engine === 'voxel' ? '3D 복셀' : st.gpu ? 'Z-map(GPU)' : 'Z-map'} 격자 ${st.nx}×${st.ny}${st.engine === 'voxel' ? '×' + st.nz : ''} (${(st.cells / 1000).toFixed(0)}천 칸, 셀 ${+st.resolution.toPrecision(4)}mm)${st.zoom ? ' · 확대 고정밀' : ''} · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
     if (st.engine === 'voxel' || st.tilted) parts.push(`공구 축이 기운 이동 ${st.tilted}개가 있어 3D 복셀로 깎습니다(자동 해상도는 거칠 수 있습니다).`);
+    if (st.meshError) parts.push(st.meshError);
     if (st.gpuFallback) parts.push(`고해상도 엔진을 쓰지 못해 기본 엔진으로 계산합니다: ${st.gpuFallback}`);
     if (st.excluded.length) parts.push(`공구 형상을 못 만든 공구(지름 없음): ${st.excluded.join(', ')}`);
     if (st.noToolMoves) parts.push(`공구 번호가 없는 공정 이동 ${st.noToolMoves}개는 깎지 않습니다.`);

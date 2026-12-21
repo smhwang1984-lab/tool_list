@@ -47,7 +47,21 @@ Last updated: 2026-11-05 (NC_Tool_List v2.3.0 — 로컬 v2.2.9(STOCK SIZE)와 G
 
 ## Version history
 
-### 2026-11-22 (latest, 데스크톱 v2.8.2 / 안드로이드 v2.2.2)
+### 2026-12-21 (latest, 데스크톱 v2.9.0 / 안드로이드 v2.3.0)
+
+- Version: 데스크톱 2.8.2 → 2.9.0, 안드로이드 2.2.2 → 2.3.0
+- Summary: **'초고정밀' 가공 시뮬레이션 엔진 추가**(해상도 목록 맨 아래 새 묶음 "초고정밀 엔진 · 솔리드", 저장 키 `mesh:ultra`, 목록 글자 "초고정밀 (솔리드 · 오차 0.005 mm)"). 기존 엔진(Z-map·복셀·GPU)의 계산 코드는 바꾸지 않고 따로 붙인 엔진이다(사용자 지시: 기존 시뮬레이션 로직은 손대지 않고 기능 하나 추가).
+  - 방식: 격자(셀) 없이 **솔리드 불리언** — 공구 회전체를 현 오차 0.005mm 안의 볼록 다면체로 만들고, 직선 이동마다 정확한 스윕 입체(민코프스키 합: 앞면은 끝점, 뒷면은 시작점, 실루엣 모서리는 사각형)를 만들어 소재에서 뺀다. 결과 형상의 벽·모서리·스캘럽이 셀 크기와 상관없이 정확하다(상용 CAM 검증 프로그램 방식). 면마다 원본 ID로 '그 면을 만든 공구' 색을 칠하고, 화면 색에 빛 방향 밝기를 구워 곡면이 보이게 했다. 급속 절삭 경고·스냅샷 되감기·STL 내보내기(닫힌 솔리드) 지원. 3축은 Z-map처럼 생크까지, 경사면/5축은 복셀처럼 날장(FL)까지 깎는다. 확대 고정밀은 쓰지 않는다(셀이 없음).
+  - 속도: 소재를 XY 타일(긴 변 16등분)로 나누고 타일마다 스윕 256개씩 모아 한 번에 뺀다(데스크톱은 타일을 스레드로 나눠 계산). 이동 1개당 데스크톱 약 8~10ms(이 PC) — 이동 수만 개 프로그램은 수 분 걸린다. 안드로이드(WebAssembly)는 더 느리다.
+  - 코드: 데스크톱 `nc_sim_mesh.py`(MeshStock), `nc_viewer_widget.py`는 연결만(해상도 키·소재 생성 분기·정보 줄·작업에 공구 축 전달). 안드로이드 `src/sim/meshStock.ts`, `simEngine`(라이브러리를 처음 고를 때 계산 스레드가 불러옴, 못 부르면 기본 엔진), `resolutionKeys`·`stockDialog`·`simLayer`.
+  - 시험: 데스크톱 `tests/test_nc_sim_mesh.py`(홈 부피 해석해 대비 0.1% 이내, 스윕 = 볼록 껍질, 조각 선분 = 한 선분, 스냅샷·급속 경고, 타일 경계면 숨김, STL 닫힘, 뷰어 연결), 기존 `test_dialog_resolution_combo...` 기대값에 새 묶음 추가. 안드로이드 골든 `tests/golden/mesh/*__mesh.json`(데스크톱이 만든 부피·공구 색별 표면적·급속 경고) ↔ `tests/meshStock.test.ts` 일치(부피 1e-6 이내), 실제 브라우저 계산 스레드 확인 `node tools/mesh_check.mjs`.
+- Open source: **Manifold 4.0.0 (Apache-2.0) 추가** — 데스크톱 `manifold3d`(Python), 안드로이드 `manifold-3d`(WebAssembly). 오픈소스 고지(`third_party_notices.COMPONENTS`, 안드로이드 `collect_licenses.mjs`·About 요약)에 추가, PyInstaller hiddenimports에 `nc_sim_mesh`, `manifold3d`. 빌드 PC 가상환경에 `manifold3d` 설치 필요(`pip install manifold3d==4.0.0`).
+- Installer/package status: **설치본·APK 모두 생성 완료**. pytest 1011 통과, npm test 399 통과.
+  - `installer/NC_Tool_List_Setup_v2.9.0.exe` SHA-256 A198ADF873D426C403D39DDFD7BA41CE6C72B8F20B59367F5A59C731A245239F (dist exe 파일 버전 2.9.0.0, 실행 12초 유지 확인)
+  - `tool_list_android/out/SumPath_v2.3.0.apk` SHA-256 D46AC01A181F5885BCEA671FA5B4A36650DAEF97DEA9A3F757517FAB1E87C034
+  - 빌드 참고: 가상환경을 E:\dev로 옮긴 뒤 `pyinstaller.exe` 실행 파일이 옛 경로를 가리켜 실패한다 → `python -m PyInstaller --noconfirm --clean NC_Tool_List.spec`로 빌드. APK는 `JAVA_HOME=E:\dev\jdk-21`(시스템 JAVA_HOME이 JDK 25라 Gradle이 실패).
+
+### 2026-11-22 (데스크톱 v2.8.2 / 안드로이드 v2.2.2)
 
 - Version: 데스크톱 2.8.1 → 2.8.2, 안드로이드 2.2.1 → 2.2.2
 - Summary: **'최고' 해상도 추가**(고해상도 엔진 · GPU 묶음의 마지막 항목, 저장 키 `gpu:max`, 목록 글자 "최고 (CAM 수준 · 목표 0.01 mm)"). 상용 CAM 검증 프로그램이 쓰는 0.01mm급 셀을 목표로, 소재 크기에 맞춰 긴 변 칸 수를 자동으로 키운다: `칸 수 = clamp(소재 긴 변 / 0.01 + 1, 2048, 상한)`. 데스크톱 상한 8192칸(그래픽 텍스처 한계 `GL_MAX_TEXTURE_SIZE`도 넘지 않음 — 프로브가 기록, 모르면 4096), 안드로이드 상한 4096칸(휴대폰 그래픽 메모리, 원본과 다른 점). 소재가 82mm(안드로이드 41mm)보다 크면 상한 때문에 셀이 0.01mm보다 굵어지므로, 그때는 [보는 영역 정밀 계산]으로 보는 곳만 0.002mm까지 내릴 수 있다. 데스크톱 `nc_sim_gpu.max_quality_cells/max_quality_cap`, 안드로이드 `gpuCells.maxQualityCells`·`resolutionKeys`(`{ gpu: null, max: true }`). 계산이 오래 걸린다(Intel Iris Plus 8192칸 · 2000선분 약 24초) — 외장 GPU에서 측정 예정.

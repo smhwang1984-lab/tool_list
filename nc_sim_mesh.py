@@ -1,0 +1,659 @@
+"""nc_sim_mesh.py — '초고정밀' 가공 시뮬레이션 엔진 (v2.9.0).
+
+기존 엔진(nc_sim Z-map / nc_sim3d 복셀 / nc_sim_gpu)과 완전히 따로 있는 추가 엔진이다. 기존 엔진의
+코드는 하나도 바꾸지 않고, 같은 소재 약속(cut_batch / snapshot / restore / clone / reset /
+display_mesh / to_mesh / rapid_cut_warnings ...)만 지켜서 뷰어가 엔진을 바꿔 끼울 수 있게 한다.
+
+방식 — 격자(셀) 없이 **솔리드(B-rep 삼각형 메쉬) 불리언**으로 깎는다. 상용 CAM 검증 프로그램처럼
+결과 형상의 정밀도가 셀 크기에 묶이지 않는다. 오차는 공구 회전체를 다각형으로 나눌 때의 현 오차
+(MESH_CHORD_TOL, 기본 0.005 mm)뿐이다.
+  1) 공구(회전체, 팁 = 원점, 축 = +Z)를 현 오차 안의 볼록 다면체로 만든다(ToolSolid).
+  2) 볼록 다면체가 직선으로 움직이며 쓸고 간 부피(스윕)는 정확히 민코프스키 합 P ⊕ [0, d]이다.
+     앞을 보는 면은 끝점으로, 뒤를 보는 면은 시작점에 두고, 두 무리의 경계(실루엣) 모서리를 d 방향으로
+     늘인 사각형으로 이어 붙이면 닫힌 다면체가 된다 — 볼록 껍질 계산 없이 numpy로 바로 만든다.
+  3) 소재(직육면체)에서 스윕들을 뺀다. 불리언은 오픈소스 Manifold(manifold3d, Apache-2.0)가 한다.
+     소재를 XY 타일로 나눠 타일마다 따로 빼서(스레드 병렬) 큰 프로그램도 계산량이 덜 불어나게 한다.
+
+공구 색: 스윕마다 Manifold 고유 ID를 붙여 두면, 불리언 뒤에도 각 삼각형이 어느 스윕의 면에서 왔는지
+남는다(run_original_id). 그래서 '그 면을 만든 공구'의 색으로 칠한다.
+
+안드로이드(tool_list_android/src/sim/meshStock.ts)는 같은 라이브러리의 WebAssembly 판(manifold-3d)으로
+같은 계산을 한다. 공구 다면체·스윕 만드는 식이 바뀌면 두 곳을 함께 고친다(CLAUDE.md 4절).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+
+import nc_sim
+
+try:
+    import manifold3d as _mf
+    IMPORT_ERROR = None
+except Exception as _exc:  # noqa: BLE001 - 배포본에 없으면 이 엔진만 못 쓴다
+    _mf = None
+    IMPORT_ERROR = _exc
+
+ENGINE_KEY = 'mesh:ultra'
+MESH_CHORD_TOL = 0.005          # 공구 회전체를 다각형으로 나눌 때 허용하는 현 오차(mm). 상용 CAM 검증 기본값(0.0127)보다 작다
+MESH_MIN_SEGMENTS = 24          # 원 둘레 최소/최대 분할 수
+MESH_MAX_SEGMENTS = 160
+MESH_CHUNK_SEGMENTS = 192       # 취소·진행 확인 단위(선분 묶음 수)
+MESH_TILE_TARGET = 16           # 소재 긴 변을 이 수만큼 타일로 나눈다(짧은 변은 비율대로)
+MESH_TILE_MIN_MM = 4.0          # 타일 한 변 최소 길이
+MESH_TILE_FLUSH = 256
+# 불리언 한 번의 비용은 소재(타일) 메쉬 크기에 비례한다. 그래서 타일을 잘게 나누고, 스윕을 타일마다 모았다가
+# 한꺼번에 빼서 같은 타일 메쉬를 되도록 적게 다시 계산한다.
+MESH_CREASE_DEG = 35.0          # 이 각도보다 꺾인 모서리에 선을 그린다
+MESH_RAPID_EPS = 1e-6           # 급속 이동이 이 부피(mm³)보다 많이 깎으면 경고
+MESH_LIGHT = (0.35, -0.45, 0.82)
+MESH_SHADE_MIN = 0.62           # 화면 색의 가장 어두운 비율(면 법선과 빛이 직각일 때)
+_COLLINEAR_EPS = 1e-9
+
+
+def mesh_engine_available():
+    """manifold3d를 불러올 수 있는가(배포본에 포함됐는가)."""
+    return _mf is not None
+
+
+def unavailable_reason():
+    return '' if _mf is not None else 'manifold3d 모듈이 없습니다 (%s)' % (IMPORT_ERROR,)
+
+
+def circle_segments(radius, tol=MESH_CHORD_TOL):
+    """반지름 radius 원을 현 오차 tol 안에서 나누는 다각형 변 수(4의 배수)."""
+    radius = max(float(radius), 1e-6)
+    ratio = max(-1.0, min(1.0, 1.0 - tol / radius))
+    half = math.acos(ratio)
+    n = int(math.ceil(math.pi / half)) if half > 1e-9 else MESH_MAX_SEGMENTS
+    n = max(MESH_MIN_SEGMENTS, min(MESH_MAX_SEGMENTS, n))
+    return int(math.ceil(n / 4.0) * 4)
+
+
+def tool_profile(tool, height, tol=MESH_CHORD_TOL):
+    """공구 단면(반경 r, 팁 기준 높이 z) 점 목록 — 축에서 바깥으로, 마지막은 (R, height).
+    nc_sim.ToolShape의 형상 매개변수(profile_params)로 정확히 만들고, 모르면 height_at으로 샘플한다."""
+    R = float(tool.radius)
+    params = tool.profile_params()
+    pts = [(0.0, 0.0)]
+    if params is not None and int(params[0]) == nc_sim.PROFILE_FLAT:
+        pts.append((R, 0.0))
+    elif params is not None and int(params[0]) == nc_sim.PROFILE_CORNER:
+        flat_r, corner_r = float(params[1]), float(params[2])
+        if flat_r > 1e-9:
+            pts.append((flat_r, 0.0))
+        steps = max(2, int(math.ceil(circle_segments(corner_r, tol) / 4.0)))
+        for k in range(1, steps + 1):
+            t = (math.pi / 2.0) * k / steps
+            pts.append((flat_r + corner_r * math.sin(t), corner_r - corner_r * math.cos(t)))
+    elif params is not None and int(params[0]) == nc_sim.PROFILE_CONE:
+        pts.append((R, R * float(params[1])))
+    elif params is not None and int(params[0]) == nc_sim.PROFILE_CHAMFER:
+        flat_r = float(params[1])
+        if flat_r > 1e-9:
+            pts.append((flat_r, 0.0))
+        pts.append((R, R - flat_r))
+    else:
+        for k in range(1, 33):
+            r = R * k / 32.0
+            h = tool.height_at(r)
+            pts.append((r, 0.0 if h is None else float(h)))
+    top = max(float(height), pts[-1][1] + 1e-3)
+    pts.append((R, top))
+    return pts
+
+
+class ToolSolid:
+    """공구 하나의 볼록 다면체(팁 = 원점, 축 = +Z)와 스윕 계산에 쓰는 모서리 표."""
+
+    def __init__(self, tool, height, tol=MESH_CHORD_TOL):
+        self.radius = float(tool.radius)
+        self.height = float(height)
+        prof = tool_profile(tool, height, tol)
+        n = circle_segments(self.radius, tol)
+        th = 2.0 * np.pi * np.arange(n) / n
+        cos_t, sin_t = np.cos(th), np.sin(th)
+        pts = []
+        for r, z in prof:
+            if r < 1e-9:
+                pts.append(np.array([[0.0, 0.0, z]]))
+            else:
+                pts.append(np.stack([r * cos_t, r * sin_t, np.full(n, z)], axis=1))
+        pts.append(np.array([[0.0, 0.0, prof[-1][1]]]))
+        cloud = np.concatenate(pts)
+        mesh = _mf.Manifold.hull_points(cloud).to_mesh()
+        self.V = np.asarray(mesh.vert_properties, dtype=np.float64)[:, :3].copy()
+        self.F = np.asarray(mesh.tri_verts, dtype=np.int64).copy()
+        self._prepare()
+
+    def _prepare(self):
+        V, F = self.V, self.F
+        a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+        N = np.cross(b - a, c - a)
+        N /= np.maximum(np.linalg.norm(N, axis=1), 1e-30)[:, None]
+        self.N = N
+        nv = V.shape[0]
+        he = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+        hf = np.tile(np.arange(F.shape[0]), 3)
+        key = he[:, 0] * nv + he[:, 1]
+        rkey = he[:, 1] * nv + he[:, 0]
+        order = np.argsort(key, kind='stable')
+        pos = np.searchsorted(key[order], rkey)
+        twin = order[np.minimum(pos, order.size - 1)]
+        if not np.array_equal(key[twin], rkey):
+            raise RuntimeError('공구 다면체가 닫혀 있지 않습니다')
+        sel = he[:, 0] < he[:, 1]
+        self.E = he[sel]              # 모서리 a→b (면 Ef 안의 방향)
+        self.Ef = hf[sel]
+        self.Eg = hf[twin[sel]]
+
+    def oriented(self, axis):
+        """공구 축을 axis(단위벡터)로 돌린 꼭짓점·법선. +Z면 그대로."""
+        R = rotation_to(axis)
+        if R is None:
+            return self.V, self.N
+        return self.V @ R.T, self.N @ R.T
+
+    def sweep_arrays(self, p0, p1, V=None, N=None):
+        """p0 → p1 직선 이동의 스윕(민코프스키 합) — (verts (2nv,3), tris (k,3))."""
+        V = self.V if V is None else V
+        N = self.N if N is None else N
+        nv = V.shape[0]
+        d = np.asarray(p1, dtype=np.float64) - np.asarray(p0, dtype=np.float64)
+        if float(d @ d) < 1e-18:
+            return V + p0, self.F
+        front = (N @ d) > 0.0
+        F = self.F.copy()
+        F[front] += nv
+        sil = front[self.Ef] != front[self.Eg]
+        a, b = self.E[sil, 0], self.E[sil, 1]
+        ef_front = front[self.Ef[sil]]
+        A = np.where(ef_front, b, a)          # A→B: 뒤쪽 면 안의 모서리 방향
+        B = np.where(ef_front, a, b)
+        q1 = np.stack([B, A, A + nv], axis=1)
+        q2 = np.stack([B, A + nv, B + nv], axis=1)
+        verts = np.concatenate([V + p0, V + p1])
+        return verts, np.concatenate([F, q1, q2])
+
+
+def rotation_to(axis):
+    """+Z를 axis로 보내는 회전 행렬. 거의 +Z면 None."""
+    a = np.asarray(axis, dtype=np.float64)
+    n = float(np.linalg.norm(a))
+    if n < 1e-12:
+        return None
+    a = a / n
+    if a[2] > 1.0 - 1e-12:
+        return None
+    if a[2] < -1.0 + 1e-12:
+        return np.diag([1.0, -1.0, -1.0])
+    v = np.array([-a[1], a[0], 0.0])          # z × a
+    s = float(np.linalg.norm(v))
+    c = float(a[2])
+    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + vx + vx @ vx * ((1 - c) / (s * s))
+
+
+def _manifold_from(verts, tris):
+    mesh = _mf.Mesh(vert_properties=np.ascontiguousarray(verts, dtype=np.float32),
+                    tri_verts=np.ascontiguousarray(tris, dtype=np.uint32))
+    return _mf.Manifold(mesh)
+
+
+def merge_collinear(P0, P1, keys):
+    """이어지고 방향이 같은 선분을 하나로 합친다(결과 형상이 똑같다 — 같은 공구의 볼록 스윕 합).
+    keys: 합쳐도 되는지 가를 값(공구·색·급속·축 등이 다르면 안 된다). 돌려줌: 각 묶음의 (시작, 끝) 위치."""
+    count = P0.shape[0]
+    keys = np.asarray(keys)
+    D = P1 - P0
+    L = np.linalg.norm(D, axis=1)
+    U = D / np.where(L > 1e-9, L, 1.0)[:, None]
+    # 앞 선분 끝과 이 선분 시작이 붙어 있는가(이 조건이 깨지면 무조건 끊는다)
+    joined = np.zeros(count, dtype=bool)
+    if count > 1:
+        joined[1:] = np.all(np.abs(P0[1:] - P1[:-1]) <= 1e-9, axis=1)
+    joined_l = joined.tolist()
+    long_l = (L > 1e-9).tolist()
+    keys_l = keys.tolist()
+    groups = []
+    start = 0
+    for i in range(1, count + 1):
+        if i < count and joined_l[i] and keys_l[i] == keys_l[start] and long_l[start] and long_l[i]:
+            a, b = U[start], U[i]
+            cx = a[1] * b[2] - a[2] * b[1]
+            cy = a[2] * b[0] - a[0] * b[2]
+            cz = a[0] * b[1] - a[1] * b[0]
+            if math.sqrt(cx * cx + cy * cy + cz * cz) < _COLLINEAR_EPS * 1e3 and a @ b > 0:
+                continue
+        groups.append((start, i))
+        start = i
+    return groups
+
+
+class MeshStock:
+    """초고정밀 소재 — Manifold 솔리드(타일별) + 면 색 표. ZMapStock과 같은 약속으로 뷰어에 끼운다."""
+
+    heavy = True                 # 짧은 계산도 백그라운드 스레드로
+    engine_name = 'mesh'
+    is_voxel = False
+    wants_axes = True            # 뷰어 작업이 경사면/5축 공구 축(axes0/axes1)을 넘겨 준다
+
+    def __init__(self, bounds, tall_tools=True):
+        if _mf is None:
+            raise RuntimeError(unavailable_reason())
+        self.x0, self.x1 = (float(v) for v in bounds['X'])
+        self.y0, self.y1 = (float(v) for v in bounds['Y'])
+        self.zlo, self.ztop = (float(v) for v in bounds['Z'])
+        self.resolution = MESH_CHORD_TOL           # 정보 줄·호환용(셀이 아니라 현 오차)
+        self.tall_tools = bool(tall_tools)         # 3축: 공구 위쪽(생크)도 소재 윗면 위까지 깎는다(Z-map과 같게)
+        self._tile_edges()
+        self._solids = {}
+        self._pool = None
+        self.reset()
+
+    # -- 타일 ---------------------------------------------------------------
+    def _tile_edges(self):
+        lx, ly = self.x1 - self.x0, self.y1 - self.y0
+        size = max(max(lx, ly) / MESH_TILE_TARGET, MESH_TILE_MIN_MM)
+        nx = max(1, int(round(lx / size)))
+        ny = max(1, int(round(ly / size)))
+        self.tile_x = np.linspace(self.x0, self.x1, nx + 1)
+        self.tile_y = np.linspace(self.y0, self.y1, ny + 1)
+        self._tb = np.array(self._tile_boxes(), dtype=np.float64).reshape(-1, 4)
+
+    def _tile_boxes(self):
+        boxes = []
+        for j in range(len(self.tile_y) - 1):
+            for i in range(len(self.tile_x) - 1):
+                boxes.append((self.tile_x[i], self.tile_x[i + 1], self.tile_y[j], self.tile_y[j + 1]))
+        return boxes
+
+    def reset(self):
+        self.tiles = []
+        self._stock_id = None
+        for (xa, xb, ya, yb) in self._tile_boxes():
+            box = _mf.Manifold.cube((xb - xa, yb - ya, self.ztop - self.zlo)).translate((xa, ya, self.zlo))
+            box = box.as_original()
+            if self._stock_id is None:
+                self._stock_id = int(box.original_id())
+            self.tiles.append(box)
+        self._stock_ids = {int(t.original_id()) for t in self.tiles}
+        self._pending = [[] for _ in self.tiles]
+        self.id_color = {}                # Manifold 원본 ID → 공구 색 id
+        self.rapid_cut_warnings = []
+        self.cut_count = 0
+        self._version = 0
+        self._mesh_cache = None
+
+    # -- 정보 ---------------------------------------------------------------
+    def cell_count(self):
+        return int(sum(t.num_tri() for t in self.tiles))
+
+    def triangle_count(self):
+        return self.cell_count()
+
+    def any_cut(self):
+        return self.cut_count > 0
+
+    def extent(self):
+        return ((self.x0, self.x1), (self.y0, self.y1))
+
+    # -- 스냅샷 -------------------------------------------------------------
+    def snapshot(self):
+        # Manifold 객체는 바뀌지 않으므로 참조만 남긴다(복사 비용 없음).
+        return (list(self.tiles), dict(self.id_color), self.cut_count)
+
+    @staticmethod
+    def snapshot_bytes(snap):
+        return int(sum(t.num_tri() for t in snap[0]) * 60 + len(snap[1]) * 16 + 64)
+
+    def snapshot_nbytes(self):
+        return self.snapshot_bytes(self.snapshot())
+
+    def restore(self, snap):
+        tiles, ids, count = snap
+        self.tiles = list(tiles)
+        self._pending = [[] for _ in self.tiles]
+        self.id_color = dict(ids)
+        self.cut_count = int(count)
+        self._version += 1
+        self._mesh_cache = None
+
+    def clone(self):
+        other = type(self).__new__(type(self))
+        other.__dict__.update(self.__dict__)
+        other.tiles = list(self.tiles)
+        other.id_color = dict(self.id_color)
+        other.rapid_cut_warnings = list(self.rapid_cut_warnings)
+        other._pending = [[] for _ in self.tiles]
+        other._pool = None
+        return other
+
+    # -- 공구 ---------------------------------------------------------------
+    def _solid_for(self, tool, tall):
+        if tall:
+            height = (self.ztop - self.zlo) + max(tool.length, tool.cut_length) + 1.0
+        else:
+            height = max(tool.cut_length, 1e-3)
+        key = (id(tool), round(height, 6))
+        solid = self._solids.get(key)
+        if solid is None:
+            solid = ToolSolid(tool, height)
+            self._solids[key] = solid
+        return solid
+
+    def _sweep(self, solid, p0, p1, a0, a1):
+        """한 선분의 스윕 Manifold. 축이 같으면 정확한 민코프스키 합, 축이 바뀌면(동시 5축)
+        잘게 나눠 두 자세의 볼록 껍질로 잇는다."""
+        if a0 is None:
+            verts, tris = solid.sweep_arrays(p0, p1)
+            return _manifold_from(verts, tris)
+        cosang = float(np.clip(np.dot(a0, a1), -1.0, 1.0))
+        angle = math.degrees(math.acos(cosang))
+        if angle < 0.05:
+            V, N = solid.oriented(a0)
+            verts, tris = solid.sweep_arrays(p0, p1, V, N)
+            return _manifold_from(verts, tris)
+        steps = max(1, int(math.ceil(angle / 1.0)))
+        parts = []
+        prev_p, prev_a = p0, a0
+        for k in range(1, steps + 1):
+            t = k / steps
+            p = p0 + (p1 - p0) * t
+            a = a0 * (1 - t) + a1 * t
+            a = a / max(np.linalg.norm(a), 1e-12)
+            V0, _n0 = solid.oriented(prev_a)
+            V1, _n1 = solid.oriented(a)
+            parts.append(_mf.Manifold.hull_points(np.concatenate([V0 + prev_p, V1 + p])))
+            prev_p, prev_a = p, a
+        return _mf.Manifold.batch_boolean(parts, _mf.OpType.Add) if len(parts) > 1 else parts[0]
+
+    # -- 절삭 ---------------------------------------------------------------
+    def _pool_get(self):
+        if self._pool is None:
+            workers = max(1, min(len(self.tiles), (os.cpu_count() or 2)))
+            self._pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+        return self._pool
+
+    def _tiles_hit(self, bbox):
+        tb = self._tb
+        if bbox[2] >= self.ztop:
+            return np.zeros(0, dtype=np.int64)
+        return np.nonzero((bbox[0] < tb[:, 1]) & (bbox[3] > tb[:, 0]) & (bbox[1] < tb[:, 3]) & (bbox[4] > tb[:, 2]))[0]
+
+    def _queue(self, man, bbox):
+        """스윕을 겹치는 타일마다 쌓는다. 꽉 찬 타일이 생기면 그 타일들만 뺀다."""
+        full = []
+        for idx in self._tiles_hit(bbox):
+            lst = self._pending[idx]
+            lst.append(man)
+            if len(lst) >= MESH_TILE_FLUSH:
+                full.append(int(idx))
+        if full:
+            self._flush(full)
+
+    def _flush(self, which=None):
+        """쌓인 스윕을 타일에서 뺀다(which=None이면 전부). 타일끼리는 서로 상관없어 스레드로 나눠 한다."""
+        if which is None:
+            which = [i for i, lst in enumerate(self._pending) if lst]
+        if not which:
+            return
+
+        def work(idx):
+            sel = self._pending[idx]
+            res = _mf.Manifold.batch_boolean([self.tiles[idx]] + sel, _mf.OpType.Subtract)
+            res.status()
+            return idx, res
+
+        pool = self._pool_get() if len(which) > 1 else None
+        results = list(pool.map(work, which)) if pool is not None else [work(i) for i in which]
+        for idx, res in results:
+            self.tiles[idx] = res
+            self._pending[idx] = []
+        self._version += 1
+        self._mesh_cache = None
+
+    def _subtract(self, items):
+        """items: [(manifold, bbox)] — 바로 뺀다(쌓인 것도 함께)."""
+        for man, bbox in items:
+            self._queue(man, bbox)
+        self._flush()
+
+    def _removes_material(self, man, bbox):
+        for idx in self._tiles_hit(bbox):
+            inter = self.tiles[int(idx)] ^ man
+            if inter.volume() > MESH_RAPID_EPS:
+                return True
+        return False
+
+    def cut_batch(self, P0, P1, tools, tool_idx, rapid, color, src_lines=None, seqs=None,
+                  cancel=None, progress=None, chunk=MESH_CHUNK_SEGMENTS, use_numba=None,
+                  axes0=None, axes1=None):
+        """ZMapStock.cut_batch와 같은 약속(+ 공구 축 axes0/axes1, None이면 +Z).
+        돌려줌: 끝까지 했으면 True, 취소로 멈췄으면 False."""
+        P0 = np.ascontiguousarray(P0, dtype=np.float64).reshape(-1, 3)
+        P1 = np.ascontiguousarray(P1, dtype=np.float64).reshape(-1, 3)
+        total = P0.shape[0]
+        if total == 0:
+            return True
+        tool_idx = np.asarray(tool_idx, dtype=np.int64)
+        rapid = np.asarray(rapid, dtype=bool)
+        color = np.asarray(color, dtype=np.int64)
+        tall = self.tall_tools and axes0 is None
+        if axes0 is not None:
+            axes0 = np.asarray(axes0, dtype=np.float64).reshape(-1, 3)
+            axes1 = axes0 if axes1 is None else np.asarray(axes1, dtype=np.float64).reshape(-1, 3)
+            vertical = (np.abs(axes0[:, 2]) > 1.0 - 1e-12) & (np.abs(axes1[:, 2]) > 1.0 - 1e-12) \
+                & (axes0[:, 2] > 0) & (axes1[:, 2] > 0)
+        else:
+            vertical = np.ones(total, dtype=bool)
+        valid = (tool_idx >= 0) & (tool_idx < len(tools))
+        valid &= np.array([tools[int(t)] is not None if 0 <= t < len(tools) else False for t in tool_idx],
+                          dtype=bool)
+        chunk = max(1, int(chunk or MESH_CHUNK_SEGMENTS))
+
+        # 합쳐도 되는지 가르는 값(공구·색·급속·수직·유효)을 정수 하나로
+        keys = ((tool_idx + 1) * 65536 + (color + 1)) * 8 + rapid * 4 + vertical * 2 + valid
+        groups = merge_collinear(P0, P1, keys) if total > 1 else [(0, 1)]
+
+        self._flush()
+        done_mark = 0
+        for gi, (s, e) in enumerate(groups):
+            if gi % 16 == 0:
+                if cancel is not None and cancel():
+                    self._pending = [[] for _ in self.tiles]
+                    return False
+                if progress is not None and gi and s - done_mark >= chunk:
+                    progress(s, total)
+                    done_mark = s
+            if not valid[s]:
+                continue
+            tool = tools[int(tool_idx[s])]
+            p0, p1 = P0[s], P1[e - 1]
+            if vertical[s]:
+                solid = self._solid_for(tool, tall)
+                man = self._sweep(solid, p0, p1, None, None)
+            else:
+                solid = self._solid_for(tool, False)
+                man = self._sweep(solid, p0, p1, axes0[s], axes1[e - 1])
+            if man.is_empty():
+                continue
+            man = man.as_original()
+            bbox = man.bounding_box()
+            if bbox[2] >= self.ztop - 1e-9 or bbox[0] >= self.x1 or bbox[3] <= self.x0 \
+                    or bbox[1] >= self.y1 or bbox[4] <= self.y0:
+                continue                                    # 소재 밖(허공) 이동
+            self.id_color[int(man.original_id())] = int(color[s])
+            if rapid[s]:
+                self._flush()
+                if self._removes_material(man, bbox):
+                    for g in range(s, e):
+                        src = None if src_lines is None else src_lines[g]
+                        seq = None if seqs is None else seqs[g]
+                        self.rapid_cut_warnings.append((None if src is None else int(src),
+                                                        None if seq is None else int(seq)))
+                    self._subtract([(man, bbox)])
+                    self.cut_count += 1
+                continue
+            self._queue(man, bbox)
+            self.cut_count += 1
+        if cancel is not None and cancel():
+            self._pending = [[] for _ in self.tiles]
+            return False
+        self._flush()
+        self._version += 1
+        self._mesh_cache = None
+        if progress is not None and done_mark < total:
+            progress(total, total)
+        return True
+
+    def cut_point(self, pt, tool, color_id=None):
+        p = np.asarray(pt, dtype=np.float64).reshape(1, 3)
+        self.cut_batch(p, p, [tool], [0], [False], [-1 if color_id is None else color_id])
+
+    def cut_segment(self, p0, p1, tool, rapid=False, src_line=None, seq=None, color_id=None):
+        self.cut_batch(np.asarray(p0, dtype=np.float64).reshape(1, 3),
+                       np.asarray(p1, dtype=np.float64).reshape(1, 3),
+                       [tool], [0], [rapid], [-1 if color_id is None else color_id],
+                       src_lines=[src_line], seqs=[seq])
+
+    # -- 결과 ---------------------------------------------------------------
+    def volume(self):
+        return float(sum(t.volume() for t in self.tiles))
+
+    def solid(self):
+        """타일을 하나로 합친 닫힌 솔리드(STL·검사용)."""
+        if len(self.tiles) == 1:
+            return self.tiles[0]
+        return _mf.Manifold.batch_boolean(list(self.tiles), _mf.OpType.Add)
+
+    def _face_color_ids(self, mesh):
+        """삼각형마다 공구 색 id(-1 = 원래 소재 면)."""
+        tri_count = len(mesh.tri_verts)
+        out = np.full(tri_count, -1, dtype=np.int64)
+        run_index = np.asarray(mesh.run_index, dtype=np.int64)
+        run_ids = np.asarray(mesh.run_original_id, dtype=np.int64)
+        for k in range(len(run_ids)):
+            cid = self.id_color.get(int(run_ids[k]))
+            if cid is None:
+                continue
+            out[run_index[k] // 3: run_index[k + 1] // 3] = cid
+        return out
+
+    def _raw_tiles(self):
+        """타일마다 (verts float64, tris int64, 색 id) — 버전이 같으면 다시 계산하지 않는다."""
+        cache = self._mesh_cache
+        if cache is not None and cache.get('version') == self._version and 'raw' in cache:
+            return cache['raw']
+        raw = []
+        for t in self.tiles:
+            mesh = t.to_mesh()
+            V = np.asarray(mesh.vert_properties, dtype=np.float64)[:, :3]
+            Fc = np.asarray(mesh.tri_verts, dtype=np.int64)
+            raw.append((V, Fc, self._face_color_ids(mesh)))
+        self._mesh_cache = {'version': self._version, 'raw': raw}
+        return raw
+
+    def _face_palette(self, cids, verts_z, color_map, mode, default_color):
+        default_rgba = np.asarray(default_color, dtype=np.float32)
+        count = cids.shape[0]
+        if mode == 'solid' or (mode != 'depth' and not color_map):
+            return np.tile(default_rgba, (count, 1))
+        if mode == 'depth':
+            return nc_sim.depth_colors(verts_z, self.ztop, self.zlo, default_rgba[3])
+        max_id = max(color_map)
+        palette = np.tile(default_rgba, (max_id + 2, 1))
+        for cid, rgba in color_map.items():
+            if 0 <= cid <= max_id:
+                palette[cid + 1] = np.asarray(rgba, dtype=np.float32)
+        return palette[np.clip(cids, -1, max_id) + 1]
+
+    def _seam_mask(self, V, Fc):
+        """타일끼리 맞닿은 안쪽 경계면(화면에 보이면 안 되는 면)."""
+        keep = np.ones(Fc.shape[0], dtype=bool)
+        tri = V[Fc]
+        for axis, edges in ((0, self.tile_x[1:-1]), (1, self.tile_y[1:-1])):
+            coords = tri[:, :, axis]
+            for edge in edges:
+                on = np.all(np.abs(coords - edge) < 1e-6, axis=1)
+                keep &= ~on
+        return keep
+
+    def display_mesh(self, max_n=None, color_map=None, mode='tool',
+                     default_color=nc_sim.DEFAULT_STOCK_COLOR, edges=True, quads_max=None):
+        """화면용 (verts, faces, colors, edge_verts). 면마다 정점을 따로 둬서(평면 음영) 면 색이
+        섞이지 않고, 빛 방향에 따른 밝기를 색에 구워 넣어 곡면이 보이게 한다."""
+        all_v, all_c, all_e = [], [], []
+        light = np.asarray(MESH_LIGHT, dtype=np.float64)
+        light /= np.linalg.norm(light)
+        for V, Fc, cids in self._raw_tiles():
+            if Fc.shape[0] == 0:
+                continue
+            keep = self._seam_mask(V, Fc) if len(self.tiles) > 1 else np.ones(Fc.shape[0], dtype=bool)
+            F = Fc[keep]
+            ci = cids[keep]
+            tri = V[F]                                            # (k, 3, 3)
+            n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            n /= np.maximum(np.linalg.norm(n, axis=1), 1e-30)[:, None]
+            shade = MESH_SHADE_MIN + (1.0 - MESH_SHADE_MIN) * np.abs(n @ light)
+            if mode == 'depth':
+                zc = tri[:, :, 2].mean(axis=1)
+                rgba = self._face_palette(ci, zc, color_map, mode, default_color)
+            else:
+                rgba = self._face_palette(ci, None, color_map, mode, default_color)
+            rgba = np.array(rgba, dtype=np.float32, copy=True)
+            rgba[:, :3] *= shade[:, None].astype(np.float32)
+            all_v.append(tri.reshape(-1, 3).astype(np.float32))
+            all_c.append(np.repeat(rgba, 3, axis=0))
+            if edges:
+                all_e.append(crease_edges_tri(V, F, MESH_CREASE_DEG))
+        if not all_v:
+            return (np.zeros((0, 3), np.float32), np.zeros((0, 3), np.int32),
+                    np.zeros((0, 4), np.float32), np.zeros((0, 3), np.float32))
+        verts = np.concatenate(all_v)
+        colors = np.concatenate(all_c).astype(np.float32)
+        faces = np.arange(verts.shape[0], dtype=np.int32).reshape(-1, 3)
+        edge_verts = np.concatenate(all_e).astype(np.float32) if all_e else np.zeros((0, 3), np.float32)
+        if edge_verts.shape[0] > 2 * nc_sim.SIM_EDGE_SEGMENT_LIMIT:
+            keep = np.linspace(0, edge_verts.shape[0] // 2 - 1, nc_sim.SIM_EDGE_SEGMENT_LIMIT).astype(np.int64)
+            edge_verts = edge_verts.reshape(-1, 2, 3)[keep].reshape(-1, 3)
+        return verts, faces, colors, edge_verts
+
+    def to_mesh(self, color_map=None, default_color=nc_sim.DEFAULT_STOCK_COLOR, mode='tool'):
+        """닫힌 삼각형 메쉬(STL 내보내기): (verts float32, faces int32, colors float32)."""
+        whole = self.solid()
+        mesh = whole.to_mesh()
+        V = np.asarray(mesh.vert_properties, dtype=np.float32)[:, :3].copy()
+        F = np.asarray(mesh.tri_verts, dtype=np.int32).copy()
+        colors = np.tile(np.asarray(default_color, dtype=np.float32), (V.shape[0], 1))
+        return V, F, colors
+
+
+def crease_edges_tri(V, F, angle_deg):
+    """이웃한 두 삼각형의 법선이 angle_deg 넘게 꺾이는 모서리 — (2M, 3) float32. 한쪽 면만 있는
+    모서리(타일 경계)는 그리지 않는다."""
+    if F.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    tri = V[F]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    n /= np.maximum(np.linalg.norm(n, axis=1), 1e-30)[:, None]
+    a = np.concatenate([F[:, 0], F[:, 1], F[:, 2]])
+    b = np.concatenate([F[:, 1], F[:, 2], F[:, 0]])
+    owner = np.tile(np.arange(F.shape[0]), 3)
+    lo = np.minimum(a, b)
+    hi = np.maximum(a, b)
+    key = lo * (V.shape[0] + 1) + hi
+    order = np.argsort(key, kind='stable')
+    ks = key[order]
+    same = ks[1:] == ks[:-1]
+    first = order[:-1][same]
+    second = order[1:][same]
+    cosang = np.einsum('ij,ij->i', n[owner[first]], n[owner[second]])
+    sharp = cosang < math.cos(math.radians(angle_deg))
+    e_lo, e_hi = lo[first][sharp], hi[first][sharp]
+    pts = np.stack([V[e_lo], V[e_hi]], axis=1).reshape(-1, 3)
+    return np.ascontiguousarray(pts, dtype=np.float32)

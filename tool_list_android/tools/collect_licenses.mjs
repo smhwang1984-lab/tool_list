@@ -16,6 +16,7 @@ export const COMPONENTS = [
   ['three.js', 'MIT', '3D 뷰어', 'https://threejs.org'],
   ['CodeMirror', 'MIT', 'NC 편집기', 'https://codemirror.net'],
   ['pdfmake', 'MIT', 'PDF 출력', 'https://pdfmake.github.io'],
+  ['Manifold (manifold-3d)', 'Apache-2.0', '초고정밀 형상 계산(솔리드 불리언, v2.3.0)', 'https://github.com/elalish/manifold'],
   ['Noto Sans KR', 'OFL-1.1', 'PDF 글꼴', 'https://fonts.google.com/noto/specimen/Noto+Sans+KR'],
   ['AndroidX (appcompat, coordinatorlayout, core-splashscreen)', 'Apache-2.0', '안드로이드 기본 라이브러리', 'https://developer.android.com/jetpack/androidx'],
 ];

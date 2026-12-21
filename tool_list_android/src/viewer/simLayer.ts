@@ -29,6 +29,10 @@ export interface SimStatus {
   /** 고해상도 엔진(GPU)으로 깎고 있나 / 요청했지만 못 써서 기본 엔진으로 간 이유 */
   gpu: boolean;
   gpuFallback: string;
+  /** 초고정밀 엔진(솔리드)인가 · 삼각형 수 · 못 쓸 때 이유 (원본 v2.9.0) */
+  mesh: boolean;
+  meshTris: number;
+  meshError: string;
   /** 확대 고정밀(보이는 영역만 더 작은 셀) 중인가 */
   zoom: boolean;
   cutSegments: number;
@@ -66,7 +70,7 @@ export interface SimLayer {
 /** pct: 0~1, busy=false 이면 끝난 것 */
 export type SimProgress = (busy: boolean, pct: number) => void;
 
-const EMPTY: EngineStatus = { hasStock: false, busy: false, cells: 0, nx: 0, ny: 0, nz: 1, resolution: 0, cutSegments: 0, rapidLines: [], gpu: false, gpuFallback: '', ack: 0 };
+const EMPTY: EngineStatus = { hasStock: false, busy: false, cells: 0, nx: 0, ny: 0, nz: 1, resolution: 0, cutSegments: 0, rapidLines: [], gpu: false, gpuFallback: '', mesh: false, meshTris: 0, meshError: '', ack: 0 };
 
 /** 소재 범위가 지금 프로그램 종류에 맞아 소재를 만들 수 있나 (SimEngine.makeStock 의 null 조건과 같다) */
 function canMake(program: SimProgram | LatheProgram | null, bounds: Bounds | LatheBounds | null): boolean {
@@ -186,11 +190,13 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
 
   let req: { bounds: Bounds | LatheBounds | null; resolution: SimResolution; on: boolean } | null = null;
   let zoomed = false;
+  const isMeshRes = (r: SimResolution): boolean => typeof r === 'object' && r !== null && 'mesh' in r;
   const applyStock = (b: Bounds | LatheBounds | null, resolution: SimResolution, on: boolean, zoom: boolean): void => {
     bounds = b;
     enabled = on && canMake(program, b);
     if (!canMake(program, b)) { disposeMesh(); hideGpu(); group.visible = false; }
-    const wantGpu = typeof resolution === 'object' && resolution !== null && !!probe?.ok && !!b && 'X' in b;
+    const wantMesh = typeof resolution === 'object' && resolution !== null && 'mesh' in resolution && !zoom;
+    const wantGpu = typeof resolution === 'object' && resolution !== null && 'gpu' in resolution && !!probe?.ok && !!b && 'X' in b;
     if (wantGpu !== useGpu) {
       // 엔진이 바뀌면 쓰던 쪽 소재를 놓는다
       send({ t: 'stock', bounds: null, resolution: null, enabled: false });
@@ -198,7 +204,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       useGpu = wantGpu;
     }
     const cpuRes = typeof resolution === 'object' ? null : resolution;
-    send({ t: 'stock', bounds: b, resolution: cpuRes, enabled: on, gpu: wantGpu ? { cells: (resolution as { gpu: number | null }).gpu, zoom, max: !zoom && !!(resolution as { max?: boolean }).max } : null });
+    send({ t: 'stock', bounds: b, resolution: cpuRes, enabled: on, mesh: wantMesh, gpu: wantGpu ? { cells: (resolution as { gpu: number | null }).gpu, zoom, max: !zoom && !!(resolution as { max?: boolean }).max } : null });
   };
 
   return {
@@ -214,7 +220,8 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       zoomed = false;
       applyStock(b, resolution, on, false);
     },
-    canZoom: () => !!req && !!req.bounds && 'X' in req.bounds && program?.engine === 'zmap',
+    // 초고정밀(솔리드)은 셀이 없어 확대 고정밀을 쓰지 않는다(원본 can_quality_zoom과 같다)
+    canZoom: () => !!req && !!req.bounds && 'X' in req.bounds && program?.engine === 'zmap' && !isMeshRes(req.resolution),
     setZoom(region) {
       if (!region) {
         if (!zoomed || !req) return false;
@@ -222,7 +229,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
         applyStock(req.bounds, req.resolution, req.on, false);
         return true;
       }
-      if (!req || !req.bounds || !('X' in req.bounds) || program?.engine !== 'zmap') return false;
+      if (!req || !req.bounds || !('X' in req.bounds) || program?.engine !== 'zmap' || isMeshRes(req.resolution)) return false;
       const clipped = clipZoomBounds(req.bounds as Bounds, region);
       if (!clipped) return false;
       zoomed = true;
@@ -245,7 +252,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       const engine = (program?.engine ?? 'zmap') as SimStatus['engine'];
       return {
         enabled, live, busy: remote.busy, cells: remote.cells, nx: remote.nx, ny: remote.ny, nz: remote.nz, engine,
-        resolution: remote.resolution, gpu: remote.gpu, gpuFallback: remote.gpuFallback, zoom: zoomed, cutSegments: remote.cutSegments, totalSegments: program?.seg.count ?? 0,
+        resolution: remote.resolution, gpu: remote.gpu, gpuFallback: remote.gpuFallback, mesh: remote.mesh, meshTris: remote.meshTris, meshError: remote.meshError, zoom: zoomed, cutSegments: remote.cutSegments, totalSegments: program?.seg.count ?? 0,
         tilted: program?.tilted ?? 0, excluded: program?.excluded ?? [], noToolMoves: program?.noToolMoves ?? 0,
         rapidLines: remote.rapidLines, hasStock: canMake(program, bounds),
       };

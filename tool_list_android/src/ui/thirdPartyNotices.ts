@@ -9,6 +9,7 @@ export const NOTICE_SUMMARY: readonly string[] = [
   'three.js — MIT',
   'CodeMirror — MIT',
   'pdfmake — MIT',
+  'Manifold (초고정밀 형상 계산) — Apache-2.0',
   'Noto Sans KR (PDF 글꼴) — OFL-1.1',
   'AndroidX — Apache-2.0',
 ];
