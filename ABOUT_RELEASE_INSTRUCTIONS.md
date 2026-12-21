@@ -60,6 +60,7 @@ Last updated: 2026-11-05 (NC_Tool_List v2.3.0 — 로컬 v2.2.9(STOCK SIZE)와 G
   - `installer/NC_Tool_List_Setup_v2.9.0.exe` SHA-256 A198ADF873D426C403D39DDFD7BA41CE6C72B8F20B59367F5A59C731A245239F (dist exe 파일 버전 2.9.0.0, 실행 12초 유지 확인)
   - `tool_list_android/out/SumPath_v2.3.0.apk` SHA-256 D46AC01A181F5885BCEA671FA5B4A36650DAEF97DEA9A3F757517FAB1E87C034
   - 빌드 참고: 가상환경을 E:\dev로 옮긴 뒤 `pyinstaller.exe` 실행 파일이 옛 경로를 가리켜 실패한다 → `python -m PyInstaller --noconfirm --clean NC_Tool_List.spec`로 빌드. APK는 `JAVA_HOME=E:\dev\jdk-21`(시스템 JAVA_HOME이 JDK 25라 Gradle이 실패).
+- Git: **`master`와 GitHub 기본(메인) 브랜치 `agent/drag-drop-installer`에 병합 완료**(2026-12-21) — 커밋 `69006e8`(v2.9.0 / 안드로이드 v2.3.0 초고정밀 엔진) + `cca5831`(골든 SOURCE_REV 갱신). `master`에 커밋 → push → `git push origin master:agent/drag-drop-installer`(빨리감기)로 맞췄다. 메인과 차이가 없어 별도 PR은 만들지 않았다. 로컬의 `FANUC VC/` 폴더(컨트롤러 설정·장비 파일)는 사용자 지시로 커밋하지 않는다.
 
 ### 2026-11-22 (데스크톱 v2.8.2 / 안드로이드 v2.2.2)
 
