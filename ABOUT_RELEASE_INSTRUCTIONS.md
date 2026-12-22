@@ -59,6 +59,7 @@ Last updated: 2026-11-05 (NC_Tool_List v2.3.0 — 로컬 v2.2.9(STOCK SIZE)와 G
   - `installer/NC_Tool_List_Setup_v2.9.1.exe` SHA-256 8729833FA12B07C4B8AF5EF4B05B5B87876D700C2109E540D3AE375930B21D6B (dist exe 파일 버전 2.9.1.0, 실행 12초 유지 확인)
   - `tool_list_android/out/SumPath_v2.3.1.apk` SHA-256 9527294A1F4FEE5F2D15EC67E3FC1B259313E79896A91754074585C7F23F5D8E (versionCode 231, 서명 인증서는 v2.3.0과 같음)
   - 빌드 참고: Android SDK를 `E:\dev\sdk\android`에 새로 설치했다(platform 36, build-tools 35.0.0). `build_release.bat`이 이 위치를 자동으로 찾는다. 서명 키·JDK 백업 복사본은 `E:\dev\sdk`(저장소 밖).
+- 사용자 확인(2026-12-22): 데스크톱 v2.9.1과 안드로이드 v2.3.1 모두 정상 작동 확인.
 
 ### 2026-12-21 (데스크톱 v2.9.0 / 안드로이드 v2.3.0)
 
