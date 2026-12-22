@@ -413,7 +413,12 @@ export function parseChamferName(text: unknown): [tip: number, angle: number, bo
 
 export function parseToolDiameter(text: unknown): number | null {
   const s = orEmpty(text);
-  const match = reSearch(TOOL_DIA_RE, s) ?? reSearch(TOOL_D_RE, s);
+  let match = reSearch(TOOL_DIA_RE, s);
+  if (!match) {
+    const chamfer = parseChamferName(s);
+    if (chamfer) return pyFloat(chamfer[2]);
+    match = reSearch(TOOL_D_RE, s);
+  }
   if (!match) {
     const inch = reSearch(THREAD_SIZE_INCH_RE, s);
     const value = inch ? floatOrNull(inch[1]) : null;
