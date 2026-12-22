@@ -55,9 +55,10 @@ Last updated: 2026-11-05 (NC_Tool_List v2.3.0 — 로컬 v2.2.9(STOCK SIZE)와 G
   - 시뮬레이션·공구 표시: 끝 평면 + 챔퍼(각도 반영). 챔퍼 프로파일에 기울기 매개변수를 더했다(CPU·GPU 셰이더·초고정밀 엔진). 선반 턴밀의 챔퍼밀도 끝 평면을 반영한다.
   - 약어 목록 기본값에 CH.EM, CH.E/M, CHAMF EM, CHAMF E/M 추가.
 - Open source: 변경 없음.
-- Installer/package status: **설치본 생성 완료, APK는 미생성.** 데스크톱 pytest 1015개 중 파일 연결 등록/해제 1건 실패(이번 변경을 빼도 같은 실패), npm test 401 통과.
+- Installer/package status: **설치본·APK 모두 생성 완료.** 데스크톱 pytest 1015개 중 파일 연결 등록/해제 1건 실패(이번 변경을 빼도 같은 실패), npm test 401 통과.
   - `installer/NC_Tool_List_Setup_v2.9.1.exe` SHA-256 8729833FA12B07C4B8AF5EF4B05B5B87876D700C2109E540D3AE375930B21D6B (dist exe 파일 버전 2.9.1.0, 실행 12초 유지 확인)
-  - `SumPath_v2.3.1.apk`: 이 PC에 Android SDK가 없어 빌드하지 못했다. `out\`에는 v2.3.0이 남아 있다.
+  - `tool_list_android/out/SumPath_v2.3.1.apk` SHA-256 9527294A1F4FEE5F2D15EC67E3FC1B259313E79896A91754074585C7F23F5D8E (versionCode 231, 서명 인증서는 v2.3.0과 같음)
+  - 빌드 참고: Android SDK를 `E:\dev\sdk\android`에 새로 설치했다(platform 36, build-tools 35.0.0). `build_release.bat`이 이 위치를 자동으로 찾는다. 서명 키·JDK 백업 복사본은 `E:\dev\sdk`(저장소 밖).
 
 ### 2026-12-21 (데스크톱 v2.9.0 / 안드로이드 v2.3.0)
 

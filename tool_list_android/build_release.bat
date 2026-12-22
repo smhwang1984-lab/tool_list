@@ -20,6 +20,7 @@ if not defined JAVA_HOME (
     echo [ERROR] JDK not found.
     goto :fail
 )
+if not defined ANDROID_HOME if exist "%~dp0..\..\sdk\android\platforms" for %%S in ("%~dp0..\..\sdk\android") do set "ANDROID_HOME=%%~fS"
 if not defined ANDROID_HOME if exist "%LOCALAPPDATA%\Android\Sdk" set "ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk"
 if not defined ANDROID_HOME (
     echo [ERROR] Android SDK not found.
