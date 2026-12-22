@@ -175,7 +175,8 @@ def marker_for_process(path_data, values, axis_of_line=None):
     if values:
         shape = nc_sim.tool_shape_from_values(
             values.get('type'), values.get('D'), fl=values.get('FL'), r=values.get('R'),
-            sig=values.get('SIG'), pl=values.get('PL'), so=values.get('SO'))
+            sig=values.get('SIG'), pl=values.get('PL'), so=values.get('SO'),
+            tip_d=values.get('TIP_D'), tip_angle=values.get('ANGLE'))
     groups = cut_groups(path_data, axis_of_line)
     if not groups:
         return None

@@ -40,8 +40,8 @@ float profile_h(float d, vec4 p) {
     if (kind == 2) {                      // 원뿔: a = 기울기
         return d * p.y;
     }
-    if (kind == 3) {                      // 챔퍼: a = 평평한 반경
-        return max(d - p.y, 0.0);
+    if (kind == 3) {                      // 챔퍼: a = 평평한 반경, b = 기울기
+        return max(d - p.y, 0.0) * p.z;
     }
     return 0.0;                           // 0 평바닥
 }

@@ -13,6 +13,7 @@ Qt에 의존하지 않는 순수 numpy 모듈이다. STOCK을 Z-map(XY 격자마
   FILLET E/M, CUTTER, FACE MILL: 평바닥 + 바닥 모서리 R (곡면 코너)
   BALL E/M                     : 반구형 팁(코너 R = D/2인 FILLET과 같은 식)
   DRILL                        : 원뿔 팁, 각도 SIG(전각, 기본 118°)
+  챔퍼 엔드밀(D1X90X6 CH.EM)   : 끝 평면 Ø1 바깥으로 각도 90°(전각)로 벌어져 Ø6까지 (v2.9.1)
   PL 값이 있는 그 외 공구       : 중심은 평평하고 반경 D/2 - PL 지점부터
                                   45°로 깎여 올라가는 "각진 U자"(평 챔퍼) 팁
   그 외(PL도 없음)              : 평바닥 원기둥(D)으로 대체
@@ -95,7 +96,7 @@ class ToolShape:
 #   0 평바닥     h = 0
 #   1 코너 R     h = d <= a ? 0 : b - sqrt(max(b² - min(d - a, b)², 0))   (a = 평평한 반경, b = 코너 R)
 #   2 원뿔       h = d * a                                                (a = 기울기 = 1/tan(반각))
-#   3 챔퍼       h = max(d - a, 0)                                        (a = 평평한 반경)
+#   3 챔퍼       h = max(d - a, 0) * b                                    (a = 평평한 반경, b = 기울기)
 PROFILE_FLAT = 0
 PROFILE_CORNER = 1
 PROFILE_CONE = 2
@@ -135,17 +136,15 @@ def _cone_profile(half_angle_rad):
     return fn
 
 
-def _chamfer_profile(radius, chamfer_height):
-    chamfer_height = min(max(chamfer_height, 0.0), radius)
-    flat_r = radius - chamfer_height
-
+def _chamfer_profile(flat_r, slope=1.0):
     def fn(r):
-        return np.clip(r - flat_r, 0.0, None)
-    fn.params = (PROFILE_CHAMFER, float(flat_r), 0.0, 0.0)
+        return np.clip(r - flat_r, 0.0, None) * slope
+    fn.params = (PROFILE_CHAMFER, float(flat_r), float(slope), 0.0)
     return fn
 
 
-def tool_shape_from_values(tool_type, d, fl=None, r=None, sig=None, pl=None, so=None):
+def tool_shape_from_values(tool_type, d, fl=None, r=None, sig=None, pl=None, so=None,
+                           tip_d=None, tip_angle=None):
     """툴리스트 한 공구의 값으로 ToolShape를 만든다.
 
     d(지름)가 없거나 0 이하면 형상을 만들 수 없어 None을 돌려준다 — 호출부가
@@ -168,8 +167,13 @@ def tool_shape_from_values(tool_type, d, fl=None, r=None, sig=None, pl=None, so=
         return ToolShape(radius, _corner_r_profile(radius, corner_r), length, name, cut_length)
     if name in TYPE_FLAT:
         return ToolShape(radius, _flat_profile(), length, name, cut_length)
+    if tip_angle:
+        flat_r = min(max((tip_d or 0.0) / 2.0, 0.0), radius)
+        slope = 1.0 / np.tan(np.radians(tip_angle / 2.0))
+        return ToolShape(radius, _chamfer_profile(flat_r, slope), length, name, cut_length)
     if pl:
-        return ToolShape(radius, _chamfer_profile(radius, pl), length, name, cut_length)
+        flat_r = radius - min(max(pl, 0.0), radius)
+        return ToolShape(radius, _chamfer_profile(flat_r), length, name, cut_length)
     return ToolShape(radius, _flat_profile(), length, name, cut_length)
 
 

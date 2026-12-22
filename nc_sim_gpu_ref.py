@@ -40,7 +40,7 @@ def profile_h(d, params):
     if kind == nc_sim.PROFILE_CONE:
         return d * a
     if kind == nc_sim.PROFILE_CHAMFER:
-        return np.maximum(d - a, 0.0)
+        return np.maximum(d - a, 0.0) * b
     return np.zeros_like(d)
 
 

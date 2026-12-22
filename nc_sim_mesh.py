@@ -96,7 +96,7 @@ def tool_profile(tool, height, tol=MESH_CHORD_TOL):
         flat_r = float(params[1])
         if flat_r > 1e-9:
             pts.append((flat_r, 0.0))
-        pts.append((R, R - flat_r))
+        pts.append((R, (R - flat_r) * float(params[2])))
     else:
         for k in range(1, 33):
             r = R * k / 32.0

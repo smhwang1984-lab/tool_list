@@ -1,5 +1,6 @@
 // 공구 이름 → TYPE / D — 원본 DEFAULT_NAME_TYPES / clean_name_types / derive_type / derive_d
 import { RE_I, pyLen, pyRe, pyStr, pyStrip, reSearch } from './py';
+import { parseChamferName } from './latheInsertSpec';
 
 export type NameType = [abbr: string, type: string];
 
@@ -30,6 +31,10 @@ export const DEFAULT_NAME_TYPES: readonly NameType[] = [
   ['DYNAMIC E/M', 'DYNAMIC E/M'],
   ['C.MIL', 'CHAMF MILL'],
   ['CHAMF MILL', 'CHAMF MILL'],
+  ['CH.EM', 'CHAMF MILL'],
+  ['CH.E/M', 'CHAMF MILL'],
+  ['CHAMF EM', 'CHAMF MILL'],
+  ['CHAMF E/M', 'CHAMF MILL'],
   ['TAP', 'TAP'], // 원본 v2.6.9: 탭은 TYPE이 빈칸이었다
 ];
 
@@ -78,13 +83,16 @@ export function deriveType(
   for (const [abbr, typ] of sorted) {
     if (u.includes(abbr.toUpperCase())) return typ;
   }
-  return '';
+  // 원본 v2.9.1: 저장해 둔 약어 목록에 없어도 챔퍼 엔드밀 표기면 챔퍼밀
+  return parseChamferName(name) ? 'CHAMF MILL' : '';
 }
 
 const DERIVE_D_RE = pyRe(String.raw`D\s*([\d.]+)`, RE_I);
 
 /** 이름에서 지름 "D10" → "10" */
 export function deriveD(name: string | null | undefined): string {
+  const chamfer = parseChamferName(name);
+  if (chamfer) return chamfer[2];
   const m = reSearch(DERIVE_D_RE, name || '');
   return m ? m[1]! : '';
 }

@@ -4580,6 +4580,7 @@ class NCViewerWidget(QWidget):
                             values.get('type'), values.get('D'), fl=values.get('FL'),
                             r=values.get('R'), sig=values.get('SIG'), pl=values.get('PL'),
                             so=values.get('SO'),
+                            tip_d=values.get('TIP_D'), tip_angle=values.get('ANGLE'),
                         )
                     self._sim_tool_shapes[tool_no] = shape
                     if shape is None and tool_no:

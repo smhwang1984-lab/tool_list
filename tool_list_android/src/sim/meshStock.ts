@@ -81,7 +81,7 @@ export function toolProfile(tool: ToolShape, height: number, tol = MESH_CHORD_TO
   else if (kind === PROFILE_CHAMFER) {
     const flatR = p[1];
     if (flatR > 1e-9) pts.push([flatR, 0]);
-    pts.push([R, R - flatR]);
+    pts.push([R, (R - flatR) * p[2]]);
   } else pts.push([R, 0]);
   const top = Math.max(height, pts[pts.length - 1]![1] + 1e-3);
   pts.push([R, top]);

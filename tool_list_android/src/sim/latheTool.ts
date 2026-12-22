@@ -153,7 +153,10 @@ function millToolShape(g: ToolGeometry): ToolShape {
   if (!g.diameter || !g.mill_type) throw new ToolShapeError('공구 지름(D) 또는 종류를 모름 — 툴리스트 D·종류 칸을 확인하세요');
   const so = g.so || UNLIMITED_LENGTH;
   let shape;
-  if (g.mill_type === 'CHAMF') shape = toolShapeFromValues({ type: 'DRILL', D: g.diameter, FL: null, R: null, SIG: g.chamfer_angle || 90, PL: null, SO: so });
+  if (g.mill_type === 'CHAMF' && g.tip_diameter !== undefined) {
+    // 원본 v2.9.1: D1X90X6 = 끝 평면 Ø1 + 90° 챔퍼
+    shape = toolShapeFromValues({ type: 'CHAMF MILL', D: g.diameter, FL: null, R: null, SIG: null, PL: null, SO: so, TIP_D: g.tip_diameter, ANGLE: g.chamfer_angle });
+  } else if (g.mill_type === 'CHAMF') shape = toolShapeFromValues({ type: 'DRILL', D: g.diameter, FL: null, R: null, SIG: g.chamfer_angle || 90, PL: null, SO: so });
   else shape = toolShapeFromValues({ type: g.mill_type, D: g.diameter, FL: null, R: g.nose_r, SIG: null, PL: null, SO: so });
   if (!shape) throw new ToolShapeError('공구 형상을 만들 수 없음');
   return shape;

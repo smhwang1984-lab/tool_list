@@ -30,7 +30,7 @@ export function profileH(d: number, p: ProfileParams): number {
     return d > a ? b - Math.sqrt(Math.max(b * b - dr * dr, 0)) : 0;
   }
   if (kind === PROFILE_CONE) return d * p[1];
-  if (kind === PROFILE_CHAMFER) return Math.max(d - p[1], 0);
+  if (kind === PROFILE_CHAMFER) return Math.max(d - p[1], 0) * p[2];
   return 0;
 }
 

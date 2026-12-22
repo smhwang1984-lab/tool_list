@@ -248,7 +248,11 @@ def mill_tool_shape(geometry):
     if not so:
         so = UNLIMITED_LENGTH
         notes.append('날장 최대(SO) 없음 — 무제한으로 계산')
-    if mill_type == 'CHAMF':
+    if mill_type == 'CHAMF' and geometry.get('tip_diameter') is not None:
+        # v2.9.1: D1X90X6 = 끝 평면 Ø1 + 90° 챔퍼
+        shape = nc_sim.tool_shape_from_values('CHAMF MILL', diameter, so=so, tip_d=geometry['tip_diameter'],
+                                              tip_angle=geometry.get('chamfer_angle'))
+    elif mill_type == 'CHAMF':
         # 챔퍼밀 = 끝 각도(기본 90°)의 원뿔 — 드릴 원뿔 형상으로 만든다(v2.2.3, TurnMill Test T06 D2X90X6)
         angle = geometry.get('chamfer_angle') or 90.0
         shape = nc_sim.tool_shape_from_values('DRILL', diameter, fl=None, r=None, sig=angle, pl=None, so=so)

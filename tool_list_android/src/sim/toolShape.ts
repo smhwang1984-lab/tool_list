@@ -1,4 +1,5 @@
 // 밀링 공구 형상 — 원본 nc_sim.py ToolShape / tool_shape_from_values (공구 축 = +Z, 원점 = 공구 팁)
+import { parseChamferName } from '../core/latheInsertSpec';
 export interface ToolValues {
   type: string;
   D: number | null;
@@ -7,6 +8,9 @@ export interface ToolValues {
   SIG: number | null;
   PL: number | null;
   SO: number | null;
+  /** 챔퍼 엔드밀(D1X90X6)의 끝날 지름·전각 — 원본 v2.9.1 */
+  TIP_D?: number | null;
+  ANGLE?: number | null;
 }
 
 const TYPE_FLAT = new Set(['FLAT E/M', 'DYNAMIC E/M']);
@@ -17,7 +21,7 @@ export const DEFAULT_DRILL_ANGLE_DEG = 118;
 
 // v2.8.0: GPU 엔진(sim_shaders/cut.frag)이 같은 형상을 쓰도록 프로파일마다 셰이더용 매개변수
 // [종류, a, b, c]를 붙인다(원본 nc_sim.py PROFILE_* 와 같은 번호·식).
-//   0 평바닥 h=0 / 1 코너 R(a=평평한 반경, b=코너 R) / 2 원뿔(a=기울기) / 3 챔퍼(a=평평한 반경)
+//   0 평바닥 h=0 / 1 코너 R(a=평평한 반경, b=코너 R) / 2 원뿔(a=기울기) / 3 챔퍼(a=평평한 반경, b=기울기)
 export const PROFILE_FLAT = 0;
 export const PROFILE_CORNER = 1;
 export const PROFILE_CONE = 2;
@@ -89,10 +93,8 @@ function coneProfile(halfAngleRad: number): Profile {
   const slope = 1 / Math.max(Math.tan(Math.max(halfAngleRad, 1e-4)), 1e-6);
   return withParams((r) => r * slope, [PROFILE_CONE, slope, 0, 0]);
 }
-function chamferProfile(radius: number, chamferHeight: number): Profile {
-  const h = Math.min(Math.max(chamferHeight, 0), radius);
-  const flatR = radius - h;
-  return withParams((r) => Math.max(r - flatR, 0), [PROFILE_CHAMFER, flatR, 0, 0]);
+function chamferProfile(flatR: number, slope = 1): Profile {
+  return withParams((r) => Math.max(r - flatR, 0) * slope, [PROFILE_CHAMFER, flatR, slope, 0]);
 }
 
 /** 툴리스트 한 공구의 값으로 형상을 만든다. 지름이 없거나 0 이하면 null. */
@@ -110,7 +112,15 @@ export function toolShapeFromValues(v: ToolValues): ToolShape | null {
   }
   if (TYPE_FILLET.has(name)) return new ToolShape(radius, cornerRProfile(radius, v.R ? v.R : 0), length, name, cutLength);
   if (TYPE_FLAT.has(name)) return new ToolShape(radius, flatProfile(), length, name, cutLength);
-  if (v.PL) return new ToolShape(radius, chamferProfile(radius, v.PL), length, name, cutLength);
+  if (v.ANGLE) {
+    const flatR = Math.min(Math.max((v.TIP_D ?? 0) / 2, 0), radius);
+    const slope = 1 / Math.tan((v.ANGLE / 2) * (Math.PI / 180));
+    return new ToolShape(radius, chamferProfile(flatR, slope), length, name, cutLength);
+  }
+  if (v.PL) {
+    const flatR = radius - Math.min(Math.max(v.PL, 0), radius);
+    return new ToolShape(radius, chamferProfile(flatR), length, name, cutLength);
+  }
   return new ToolShape(radius, flatProfile(), length, name, cutLength);
 }
 
@@ -131,6 +141,8 @@ export function toolShapeMapFromRows(rows: readonly Record<string, unknown>[]): 
       type: String(row.TYPE ?? '').trim(),
       D: num(row.D), FL: num(row.FL), R: num(row.R), SIG: num(row.SIG), PL: num(row.PL), SO: num(row.SO),
     };
+    const chamfer = parseChamferName(row.NAME);
+    if (chamfer) [values.TIP_D, values.ANGLE] = chamfer;
     for (const key of [`T${String(n).padStart(2, '0')}`, `T${n}`, String(n)]) map.set(key, values);
   }
   return map;

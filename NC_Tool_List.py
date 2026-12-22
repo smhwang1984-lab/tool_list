@@ -34,9 +34,9 @@ import sumpath_license
 import third_party_notices
 
 
-APP_VERSION = '2.9.0'
+APP_VERSION = '2.9.1'
 APP_NAME = 'Sum Path'
-APP_BUILD_DATE = '2026-12-21'
+APP_BUILD_DATE = '2026-12-22'
 APP_CREATOR = 'Hwang.seonmun'
 APP_PURPOSE = 'NC 프로그램에서 공구 리스트를 산출하고 NC 경로를 Viewer로 확인하는 도구'
 # v2.7.0: 목록과 라이선스는 third_party_notices.COMPONENTS 한 곳에서 관리한다.
@@ -1376,6 +1376,10 @@ DEFAULT_NAME_TYPES = [
     ('DYNAMIC E/M', 'DYNAMIC E/M'),
     ('C.MIL', 'CHAMF MILL'),
     ('CHAMF MILL', 'CHAMF MILL'),
+    ('CH.EM', 'CHAMF MILL'),
+    ('CH.E/M', 'CHAMF MILL'),
+    ('CHAMF EM', 'CHAMF MILL'),
+    ('CHAMF E/M', 'CHAMF MILL'),
     ('TAP', 'TAP'),                      # v2.6.9: 탭은 TYPE이 빈칸이었다
 ]
 
@@ -1792,9 +1796,13 @@ def derive_type(name, name_types=None):
     for abbr, typ in sorted(mappings, key=lambda item: len(item[0]), reverse=True):
         if abbr.upper() in u:
             return typ
-    return ''
+    # v2.9.1: 저장해 둔 약어 목록에 없어도 챔퍼 엔드밀 표기면 챔퍼밀
+    return 'CHAMF MILL' if lathe_insert_spec.parse_chamfer_name(name) else ''
 
 def derive_d(name):
+    chamfer = lathe_insert_spec.parse_chamfer_name(name)
+    if chamfer:
+        return chamfer[2]
     m = re.search(r'D\s*([\d.]+)', name or '', re.I)
     return m.group(1) if m else ''
 
@@ -2054,6 +2062,9 @@ def tool_shape_map_from_rows(rows):
             'PL': _safe_float(row.get('PL')),
             'SO': _safe_float(row.get('SO')),
         }
+        chamfer = lathe_insert_spec.parse_chamfer_name(row.get('NAME', ''))
+        if chamfer:
+            values['TIP_D'], values['ANGLE'] = chamfer[0], chamfer[1]
         for key in ('T%02d' % number, 'T%d' % number, str(number)):
             mapping[key] = values
     return mapping

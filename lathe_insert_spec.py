@@ -146,6 +146,11 @@ _KW_LIVE_TOOL = re.compile(r'MILL[\s_-]*TOOL', re.I)
 THREAD_SIZE_INCH_RE = re.compile(r'(?<![\d.])(\d*\.\d+)\s*-\s*\d+\s*UN', re.I)
 # 챔퍼밀 각도 "D2X90X6"의 90, "90DEG"/"90°"
 CHAMFER_ANGLE_RE = re.compile(r'X\s*(\d+(?:\.\d+)?)\s*X|(\d+(?:\.\d+)?)\s*(?:DEG|°)', re.I)
+# v2.9.1: 챔퍼 엔드밀 표기 "D<끝날 지름>X<각도>X<실제 지름>" + 챔퍼 키워드 — 예: D1X90X6 CH.EM
+# = 끝 평면 Ø1, 90°, 지름 6. 지름(D)은 마지막 숫자다.
+CHAMFER_NAME_RE = re.compile(
+    r'(?<![A-Z0-9.])D\s*(\d+(?:\.\d+)?|\.\d+)\s*X\s*(\d+(?:\.\d+)?)\s*X\s*(?:D\s*)?(\d+(?:\.\d+)?)(?![0-9])', re.I)
+CHAMFER_WORD_RE = re.compile(r'CHAMF|챔퍼|(?<![A-Z])(?:CH\.?\s*E/?M|C\.MIL)(?![A-Z])', re.I)
 _KW_CUTOFF = re.compile(r'절단|CUT[\s-]?OFF|PARTING', re.I)
 _KW_THREAD = re.compile(r'나사|THREAD|THRD', re.I)
 _KW_GROOVE = re.compile(r'홈|GROOV|GRV', re.I)
@@ -364,9 +369,28 @@ def parse_groove_insert(text):
 # ISO 5608 홀더
 # --------------------------------------------------------------------------
 
+def parse_chamfer_name(text):
+    """챔퍼 엔드밀 표기 → (끝날 지름, 각도, 지름 문자열). 해당 없으면 None.
+
+    챔퍼 키워드가 있고 끝날 지름 < 지름, 0 < 각도 < 180일 때만 읽는다."""
+    text = str(text or '')
+    match = CHAMFER_NAME_RE.search(text)
+    if not match or not CHAMFER_WORD_RE.search(text):
+        return None
+    tip, angle, body = (float(v) for v in match.groups())
+    if not (0 <= tip < body and 0 < angle < 180):
+        return None
+    return tip, angle, match.group(3)
+
+
 def parse_tool_diameter(text):
     """문구의 지름(턴밀·중심 드릴 공구, mm) — "DIA-6.35"가 있으면 그것, 없으면 D<숫자>. 없으면 None."""
-    match = TOOL_DIA_RE.search(str(text or '')) or TOOL_D_RE.search(str(text or ''))
+    match = TOOL_DIA_RE.search(str(text or ''))
+    if not match:
+        chamfer = parse_chamfer_name(text)
+        if chamfer:
+            return float(chamfer[2])
+        match = TOOL_D_RE.search(str(text or ''))
     if not match:
         inch = THREAD_SIZE_INCH_RE.search(str(text or ''))
         value = _float(inch.group(1)) if inch else None
@@ -458,7 +482,7 @@ def infer_kind(insert_text, holder_text, hints=None):
         return '드릴'
     if _KW_FACECUT.search(text):
         return '페이스커터'
-    if _KW_ENDMILL.search(text):
+    if _KW_ENDMILL.search(text) or parse_chamfer_name(text):
         return '엔드밀'
     if _KW_CUTOFF.search(text):
         return '절단'
@@ -678,7 +702,7 @@ def mill_type_for(kind, insert_text=''):
     if kind == '페이스커터':
         return 'FACE MILL'
     if kind == '엔드밀':
-        if 'CHAMF' in text:
+        if 'CHAMF' in text or parse_chamfer_name(text):
             return 'CHAMF'
         if 'BALL' in text or '볼' in text:
             return 'BALL E/M'
@@ -714,6 +738,9 @@ def geometry_from_row(row):
         'thread_angle': None,
         'approach_angle': None, 'shank': None,
     }
+    chamfer = parse_chamfer_name(insert_text)
+    if chamfer:
+        geometry['tip_diameter'], geometry['chamfer_angle'] = chamfer[0], chamfer[1]
     if geometry['nose_r'] is None and insert and insert['nose_r'] is not None:
         geometry['nose_r'] = insert['nose_r']
     if geometry['nose_r'] is None and groove and groove['corner_r'] is not None:

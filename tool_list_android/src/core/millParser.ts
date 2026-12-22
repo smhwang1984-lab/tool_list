@@ -5,6 +5,7 @@ import {
 } from './alerts';
 import { COLUMNS, blankRow } from './columns';
 import { deriveD, deriveType, type NameType } from './nameTypes';
+import { parseChamferName } from './latheInsertSpec';
 import {
   COMMENT_SO_RE, KV_RE, LATHE_T_RE, M6_RE, N_RE, TOOL_RE,
 } from './patterns';
@@ -233,6 +234,8 @@ export interface ToolShapeValues {
   SIG: number | null;
   PL: number | null;
   SO: number | null;
+  TIP_D?: number;
+  ANGLE?: number;
 }
 
 /** 형상 시뮬레이션용: 뷰어 필터 키(T01/T1/1)마다 TYPE/D/FL/R/SIG/PL/SO를 묶는다(밀링 전용). */
@@ -252,6 +255,8 @@ export function toolShapeMapFromRows(rows: readonly AnyRow[] | null | undefined)
       PL: safeFloat(rget(row, 'PL')),
       SO: safeFloat(rget(row, 'SO')),
     };
+    const chamfer = parseChamferName(rget(row, 'NAME'));
+    if (chamfer) [values.TIP_D, values.ANGLE] = chamfer;
     for (const key of ['T' + pad2(number), 'T' + number, String(number)]) mapping[key] = values;
   }
   return mapping;

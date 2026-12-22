@@ -148,6 +148,10 @@ const TOOL_DIA_RE = pyRe(String.raw`(?<![A-Z])DIA\s*[-=:]?\s*(\d+(?:\.\d+)?)`, R
 const KW_LIVE_TOOL = pyRe(String.raw`MILL[\s_-]*TOOL`, RE_I);
 /** 인치 나사 호칭 ".2500-28 UNJF" — 나사밀 지름을 모를 때의 대체값(호칭 지름 inch × 25.4) */
 const THREAD_SIZE_INCH_RE = pyRe(String.raw`(?<![\d.])(\d*\.\d+)\s*-\s*\d+\s*UN`, RE_I);
+// 원본 v2.9.1: 챔퍼 엔드밀 표기 "D<끝날 지름>X<각도>X<실제 지름>" + 챔퍼 키워드 — 지름(D)은 마지막 숫자
+const CHAMFER_NAME_RE = pyRe(
+  String.raw`(?<![A-Z0-9.])D\s*(\d+(?:\.\d+)?|\.\d+)\s*X\s*(\d+(?:\.\d+)?)\s*X\s*(?:D\s*)?(\d+(?:\.\d+)?)(?![0-9])`, RE_I);
+const CHAMFER_WORD_RE = pyRe(String.raw`CHAMF|챔퍼|(?<![A-Z])(?:CH\.?\s*E/?M|C\.MIL)(?![A-Z])`, RE_I);
 /** 챔퍼밀 각도 "D2X90X6"의 90, "90DEG"/"90°" */
 const CHAMFER_ANGLE_RE = pyRe(String.raw`X\s*(\d+(?:\.\d+)?)\s*X|(\d+(?:\.\d+)?)\s*(?:DEG|°)`, RE_I);
 const KW_CUTOFF = pyRe(String.raw`절단|CUT[\s-]?OFF|PARTING`, RE_I);
@@ -397,6 +401,16 @@ export function parseGrooveInsert(text: unknown): GrooveInfo | null {
 // --------------------------------------------------------------------------
 
 /** 문구의 지름(턴밀·중심 드릴 공구, mm) — "DIA-6.35"가 있으면 그것, 없으면 D<숫자>. 없으면 null. */
+export function parseChamferName(text: unknown): [tip: number, angle: number, body: string] | null {
+  const s = orEmpty(text);
+  const match = reSearch(CHAMFER_NAME_RE, s);
+  if (!match || !reSearch(CHAMFER_WORD_RE, s)) return null;
+  const tip = pyFloat(match[1]!);
+  const angle = pyFloat(match[2]!);
+  const body = pyFloat(match[3]!);
+  return tip >= 0 && tip < body && angle > 0 && angle < 180 ? [tip, angle, match[3]!] : null;
+}
+
 export function parseToolDiameter(text: unknown): number | null {
   const s = orEmpty(text);
   const match = reSearch(TOOL_DIA_RE, s) ?? reSearch(TOOL_D_RE, s);
@@ -508,7 +522,7 @@ export function inferKind(insertText: unknown, holderText: unknown, hints?: Part
   if (reSearch(KW_NONCUT, text)) return NON_CUTTING_KIND;
   if (reSearch(KW_DRILL, text)) return '드릴';
   if (reSearch(KW_FACECUT, text)) return '페이스커터';
-  if (reSearch(KW_ENDMILL, text)) return '엔드밀';
+  if (reSearch(KW_ENDMILL, text) || parseChamferName(text)) return '엔드밀';
   if (reSearch(KW_CUTOFF, text)) return '절단';
   if (reSearch(KW_THREAD, text) || thread) return internal ? '내경나사' : '외경나사';
   if (reSearch(KW_GROOVE, text) || parseGrooveInsert(text)) {
@@ -719,7 +733,7 @@ export function millTypeFor(kind: string, insertText: unknown = ''): string | nu
   if (kind === '드릴') return 'DRILL';
   if (kind === '페이스커터') return 'FACE MILL';
   if (kind === '엔드밀') {
-    if (text.includes('CHAMF')) return 'CHAMF';
+    if (text.includes('CHAMF') || parseChamferName(text)) return 'CHAMF';
     if (text.includes('BALL') || text.includes('볼')) return 'BALL E/M';
     if (text.includes('FILLET')) return 'FILLET E/M';
     return 'FLAT E/M';
@@ -735,6 +749,7 @@ export interface ToolGeometry {
   so: number | null;
   mill_type: string | null;
   chamfer_angle: number | null;
+  tip_diameter?: number;
   nose_r: number | null;
   width: number | null;
   pitch: number | null;
@@ -781,6 +796,8 @@ export function geometryFromRow(row: Readonly<Record<string, unknown>>): ToolGeo
     thread_angle: null,
     approach_angle: null, shank: null,
   };
+  const chamfer = parseChamferName(insertText);
+  if (chamfer) [geometry.tip_diameter, geometry.chamfer_angle] = chamfer;
   if (geometry.nose_r === null && insert && insert.nose_r !== null) geometry.nose_r = insert.nose_r;
   if (geometry.nose_r === null && groove && groove.corner_r !== null) {
     geometry.nose_r = groove.corner_r; // 홈 인서트는 코너 R을 노즈 R 자리에 둔다
