@@ -60,6 +60,11 @@ Last updated: 2026-11-05 (NC_Tool_List v2.3.0 — 로컬 v2.2.9(STOCK SIZE)와 G
   - `tool_list_android/out/SumPath_v2.3.1.apk` SHA-256 9527294A1F4FEE5F2D15EC67E3FC1B259313E79896A91754074585C7F23F5D8E (versionCode 231, 서명 인증서는 v2.3.0과 같음)
   - 빌드 참고: Android SDK를 `E:\dev\sdk\android`에 새로 설치했다(platform 36, build-tools 35.0.0). `build_release.bat`이 이 위치를 자동으로 찾는다. 서명 키·JDK 백업 복사본은 `E:\dev\sdk`(저장소 밖).
 - 사용자 확인(2026-12-22): 데스크톱 v2.9.1과 안드로이드 v2.3.1 모두 정상 작동 확인.
+- Git: **`master`와 GitHub 기본 브랜치 `agent/drag-drop-installer`에 반영 완료**(2026-12-22). `master`에 직접 커밋 → push → `git push origin master:agent/drag-drop-installer`(빨리감기). PR은 만들지 않았다. 커밋: `27fd1cc`(챔퍼 엔드밀 수정·버전), `74ab7ab`(Android 선반 챔퍼밀 지름·골든), `1053535`(APK 빌드 기록·`build_release.bat`), `56f38c8`(사용자 동작 확인). 그 사이에 설치본 빌드 기록 커밋 1건.
+- 남은 사항:
+  - `D6 CH.EM`처럼 끝날 지름이 없는 이름은 TYPE은 `CHAMF MILL`이지만, 주석에 `PL`이 없으면 형상은 평바닥이다.
+  - 데스크톱 `test_register_and_unregister_file_associations_round_trip` 1건 실패(이번 변경 전에도 같음).
+  - 골든 내보내기가 이 PC에 저장된 급속 속도(24000)를 읽는다(기존 골든은 7000). 이번에는 속도만 달라진 골든을 되돌렸다. 다음에 다시 뽑을 때도 확인이 필요하다.
 
 ### 2026-12-21 (데스크톱 v2.9.0 / 안드로이드 v2.3.0)
 
