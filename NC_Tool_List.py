@@ -35,7 +35,7 @@ import sumpath_license
 import third_party_notices
 
 
-APP_VERSION = '2.9.2'
+APP_VERSION = '2.9.3'
 APP_NAME = 'Sum Path'
 APP_BUILD_DATE = '2026-12-23'
 APP_CREATOR = 'Hwang.seonmun'
@@ -4243,8 +4243,9 @@ else:
             '  행을 더블클릭하면 바로 수정할 수 있습니다.\n'
             '  삭제 / 수정 / 행 추가 / 이름 경우의 수(이름→TYPE 변환표 편집) / 머리글 포함 /\n'
             '  PDF 출력(기본 PDF 프로그램으로 바로 열림) / 표 복사(엑셀에 Ctrl+V로 붙여넣기).\n'
-            '  CATIA로 보내기: CATIA V5 드로잉에서 테이블을 선택한 뒤 누르면 새 창이 열리고, 시작 행과\n'
-            '  바뀌는 값을 확인한 다음 Y를 누르면 표 순서대로 입력합니다(드로잉 저장은 CATIA에서).\n'
+            '  CATIA로 보내기: CATIA V5 드로잉에 펼쳐 둔 시트의 Tool_list_table 테이블에 입력합니다.\n'
+            '  T번호 = 행 위치(T01은 첫 행)이고 이전 값은 지웁니다. 새 창에서 바뀌는 값을 확인하고 Y를 누르세요.\n'
+            '  REMARK에 직접 적은 글은 남습니다(드로잉 저장은 CATIA에서).\n'
             '\n'
             '■ 3D 뷰어 조작\n'
             '  좌클릭 드래그: 누른 위치 기준 회전 / Ctrl+좌클릭 드래그: 화면 이동\n'
@@ -5058,14 +5059,14 @@ else:
             rbar.addWidget(self.with_header)
             self.copy_button = self._add_button(rbar, '표 복사', self.copy_table, row_button_font)
             self._set_button_icon(self.copy_button, 'copy', '표를 복사 (엑셀에 Ctrl+V)', color_key='text')
-            # v2.9.2: 열려 있는 CATIA 드로잉의 테이블에 표 순서대로 넣는다(좁으면 아이콘만).
+            # v2.9.2: 열려 있는 CATIA 드로잉의 테이블에 넣는다(좁으면 아이콘만).
             self._catia_process = None
             self.catia_button = CollapsingButton('CATIA로 보내기')
             self.catia_button.setFont(row_button_font)
             self.catia_button.clicked.connect(self.send_to_catia)
             rbar.addWidget(self.catia_button)
             self._set_button_icon(self.catia_button, 'send_table',
-                                  'CATIA로 보내기 — 열려 있는 드로잉의 테이블에 순서대로 입력', color_key='text')
+                                  'CATIA로 보내기 — 펼쳐 둔 시트의 Tool_list_table 테이블에 입력', color_key='text')
             self.pdf_button = self._add_button(rbar, 'PDF 출력', self.export_pdf, row_button_font)
             self._set_button_icon(self.pdf_button, 'pdf', 'PDF로 저장하고 바로 열기', color_key='primary_button_text')
             self._style_export_buttons()
