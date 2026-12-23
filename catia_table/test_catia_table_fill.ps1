@@ -64,6 +64,6 @@ $a = New-Table 'A' 5 16; $b = New-Table 'B' 5 16; $script:answers = '', 'Y'
 Invoke-TableFill (New-Doc @($a, $b) $b) $text
 Assert-That 'CATIA에서 선택한 테이블 우선' ($a.Writes -eq 0 -and $b.Writes -gt 0)
 
-Assert-That '클립보드가 툴리스트가 아니면 중지' ((Get-Failure { ConvertFrom-ToolText '안녕' }) -like '*표 복사*')
+Assert-That '클립보드가 툴리스트가 아니면 중지' ((Get-Failure { ConvertFrom-ToolText '안녕' }) -like '*툴리스트가 없습니다*')
 "실패 $script:fail"
 exit $script:fail

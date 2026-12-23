@@ -1,6 +1,7 @@
 ﻿# Sum Path에서 [표 복사]한 툴리스트를 열려 있는 CATIA V5 드로잉의 테이블에 순서대로 넣는다.
 # 실행: catia_table_fill.bat (Windows PowerShell 5.1 필요 - pwsh 7에는 GetActiveObject가 없다)
 # 드로잉을 저장하지 않는다. 확인(Y)을 받기 전에는 CATIA에서 읽기만 한다.
+param([switch]$Pause)    # 앱 버튼으로 열면 결과를 읽을 수 있게 창을 잡아 둔다
 $ErrorActionPreference = 'Stop'
 
 function ConvertFrom-ToolText([string]$Text) {
@@ -11,7 +12,7 @@ function ConvertFrom-ToolText([string]$Text) {
     # CATIA 테이블에는 머리글이 없으므로 [머리글 포함]으로 복사했어도 첫 줄을 뺀다.
     if ($rows.Count -and ($rows[0][0].Trim() -in 'NO', 'TOOL NO')) { $rows.RemoveAt(0) }
     if (-not $rows.Count -or $rows[0].Count -lt 10) {
-        throw "클립보드에 툴리스트가 없습니다. Sum Path에서 [표 복사]를 먼저 눌러 주세요."
+        throw "클립보드에 툴리스트가 없습니다. Sum Path에서 공구 리스트를 만든 뒤 다시 보내 주세요."
     }
     foreach ($row in $rows) {
         if ($row.Count -ne $rows[0].Count) { throw '복사한 표의 행마다 칸 수가 다릅니다. [표 복사]를 다시 해 주세요.' }
@@ -164,6 +165,9 @@ function Get-CatiaDrawing {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
+    $code = 0
     try { Invoke-TableFill (Get-CatiaDrawing) ([string](Get-Clipboard -Raw)) }
-    catch { Write-Host ''; Write-Host ('[중지] ' + $_.Exception.Message) -ForegroundColor Red; exit 1 }
+    catch { Write-Host ''; Write-Host ('[중지] ' + $_.Exception.Message) -ForegroundColor Red; $code = 1 }
+    if ($Pause) { Write-Host ''; [void](Read-Host 'Enter를 누르면 창을 닫습니다') }
+    exit $code
 }

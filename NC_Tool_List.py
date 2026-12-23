@@ -11,6 +11,7 @@ import importlib.util
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -34,9 +35,9 @@ import sumpath_license
 import third_party_notices
 
 
-APP_VERSION = '2.9.1'
+APP_VERSION = '2.9.2'
 APP_NAME = 'Sum Path'
-APP_BUILD_DATE = '2026-12-22'
+APP_BUILD_DATE = '2026-12-23'
 APP_CREATOR = 'Hwang.seonmun'
 APP_PURPOSE = 'NC 프로그램에서 공구 리스트를 산출하고 NC 경로를 Viewer로 확인하는 도구'
 # v2.7.0: 목록과 라이선스는 third_party_notices.COMPONENTS 한 곳에서 관리한다.
@@ -2201,6 +2202,22 @@ def resource_path(relative_path):
     return str(base / relative_path)
 
 
+def launch_catia_table_fill():
+    """v2.9.2: 클립보드의 툴리스트를 CATIA 드로잉 테이블에 넣는 도구를 새 콘솔 창으로 띄운다.
+
+    도구는 Windows PowerShell 5.1이 필요하다(pwsh 7에는 GetActiveObject가 없다)."""
+    script = resource_path('catia_table/catia_table_fill.ps1')
+    if not os.path.isfile(script):
+        raise FileNotFoundError('CATIA 입력 도구 파일이 없습니다.\n%s' % script)
+    powershell = os.path.join(
+        os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    # pwsh 7에서 앱을 켰으면 그 모듈 경로가 넘어가 5.1의 Get-Clipboard가 깨질 수 있다.
+    env = {key: value for key, value in os.environ.items() if key.upper() != 'PSMODULEPATH'}
+    return subprocess.Popen(
+        [powershell, '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', script, '-Pause'],
+        creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0), env=env)
+
+
 
 def startup_log_path():
     base = Path(os.environ.get('LOCALAPPDATA') or Path.home())
@@ -2448,6 +2465,7 @@ try:
         QPlainTextEdit, QProgressDialog, QPushButton, QShortcut, QSplitter, QStackedWidget, QStyle,
         QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QTextEdit,
         QVBoxLayout, QWidget, QFrame, QSlider, QToolButton, QMenu, QWidgetAction, QSizePolicy,
+        QStyleOptionButton, QStylePainter,
     )
     import ui_icons
 except ImportError as error:
@@ -2467,6 +2485,28 @@ if QT_IMPORT_ERROR is not None:
         def __init__(self, *args, **kwargs):
             raise RuntimeError('GUI 실행에 필요한 패키지가 없습니다: %s' % QT_IMPORT_ERROR)
 else:
+    class CollapsingButton(QPushButton):
+        """v2.9.2: 자리가 모자라면 글자를 빼고 아이콘만 그리는 버튼 — 줄의 최소 폭을 거의 늘리지 않는다."""
+
+        def __init__(self, text):
+            super().__init__(text)
+            self.setAccessibleName(text)
+            self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+
+        def minimumSizeHint(self):
+            hint = super().sizeHint()
+            return QSize(self.iconSize().width() + 26, hint.height())
+
+        def is_collapsed(self):
+            return self.width() < self.sizeHint().width()
+
+        def paintEvent(self, _event):
+            option = QStyleOptionButton()
+            self.initStyleOption(option)
+            if self.is_collapsed():
+                option.text = ''
+            QStylePainter(self).drawControl(QStyle.CE_PushButton, option)
+
     class ToolTableWidget(QTableWidget):
         """v1.6.3: 표 위젯 폭이 바뀔 때마다(스플리터 드래그, 창 크기 조절,
         프로그램적 setSizes() 호출 등 원인과 무관하게) resized 시그널을 내보내
@@ -3577,11 +3617,13 @@ else:
                      'QPushButton:pressed { background: %(toolbar_active)s; }') % t
             for button in getattr(self, '_ghost_buttons', []):
                 button.setStyleSheet(ghost)
-            self.copy_button.setStyleSheet(
+            outline = (
                 'QPushButton { background: transparent; color: %(text)s; border: 1px solid %(border_strong)s;'
                 ' border-radius: 8px; padding: 5px 12px; min-height: 22px; }'
                 'QPushButton:hover { background: %(toolbar_hover)s; }'
-                'QPushButton:pressed { background: %(toolbar_active)s; }' % t)
+                'QPushButton:pressed { background: %(toolbar_active)s; }') % t
+            self.copy_button.setStyleSheet(outline)
+            self.catia_button.setStyleSheet(outline)
             self.pdf_button.setStyleSheet(
                 'QPushButton { background: %(primary_button)s; color: %(primary_button_text)s;'
                 ' border: 1px solid %(primary_button)s; border-radius: 8px; padding: 5px 12px; min-height: 22px; }'
@@ -4201,6 +4243,8 @@ else:
             '  행을 더블클릭하면 바로 수정할 수 있습니다.\n'
             '  삭제 / 수정 / 행 추가 / 이름 경우의 수(이름→TYPE 변환표 편집) / 머리글 포함 /\n'
             '  PDF 출력(기본 PDF 프로그램으로 바로 열림) / 표 복사(엑셀에 Ctrl+V로 붙여넣기).\n'
+            '  CATIA로 보내기: CATIA V5 드로잉에서 테이블을 선택한 뒤 누르면 새 창이 열리고, 시작 행과\n'
+            '  바뀌는 값을 확인한 다음 Y를 누르면 표 순서대로 입력합니다(드로잉 저장은 CATIA에서).\n'
             '\n'
             '■ 3D 뷰어 조작\n'
             '  좌클릭 드래그: 누른 위치 기준 회전 / Ctrl+좌클릭 드래그: 화면 이동\n'
@@ -5014,6 +5058,14 @@ else:
             rbar.addWidget(self.with_header)
             self.copy_button = self._add_button(rbar, '표 복사', self.copy_table, row_button_font)
             self._set_button_icon(self.copy_button, 'copy', '표를 복사 (엑셀에 Ctrl+V)', color_key='text')
+            # v2.9.2: 열려 있는 CATIA 드로잉의 테이블에 표 순서대로 넣는다(좁으면 아이콘만).
+            self._catia_process = None
+            self.catia_button = CollapsingButton('CATIA로 보내기')
+            self.catia_button.setFont(row_button_font)
+            self.catia_button.clicked.connect(self.send_to_catia)
+            rbar.addWidget(self.catia_button)
+            self._set_button_icon(self.catia_button, 'send_table',
+                                  'CATIA로 보내기 — 열려 있는 드로잉의 테이블에 순서대로 입력', color_key='text')
             self.pdf_button = self._add_button(rbar, 'PDF 출력', self.export_pdf, row_button_font)
             self._set_button_icon(self.pdf_button, 'pdf', 'PDF로 저장하고 바로 열기', color_key='primary_button_text')
             self._style_export_buttons()
@@ -7039,14 +7091,34 @@ else:
             if self.table.rowCount() == 0:
                 QMessageBox.information(self, '알림', '먼저 공구 리스트를 생성하세요.')
                 return
+            QApplication.clipboard().setText(self.table_tsv(self.with_header.isChecked()))
+            self.count.setText('복사됨! 엑셀에서 Ctrl+V')
+            QTimer.singleShot(1800, self.update_count)
+
+        def table_tsv(self, with_header):
             columns = self.active_columns()
             lines = []
-            if self.with_header.isChecked():
+            if with_header:
                 lines.append('\t'.join(label for _key, label in columns))
             for row in self.current_rows():
                 lines.append('\t'.join(str(row.get(key, '')).replace(chr(10), ' ') for key, _label in columns))
-            QApplication.clipboard().setText('\n'.join(lines))
-            self.count.setText('복사됨! 엑셀에서 Ctrl+V')
+            return '\n'.join(lines)
+
+        def send_to_catia(self):
+            """v2.9.2: 표를 클립보드에 담고 CATIA 테이블 입력 도구(catia_table)를 실행한다."""
+            if self.table.rowCount() == 0:
+                QMessageBox.information(self, '알림', '먼저 공구 리스트를 생성하세요.')
+                return
+            if self._catia_process is not None and self._catia_process.poll() is None:
+                QMessageBox.information(self, '알림', 'CATIA 입력 창이 이미 열려 있습니다. 그 창을 먼저 끝내 주세요.')
+                return
+            QApplication.clipboard().setText(self.table_tsv(False))    # CATIA 테이블에는 머리글이 없다
+            try:
+                self._catia_process = launch_catia_table_fill()
+            except OSError as error:
+                QMessageBox.critical(self, 'CATIA로 보내기 실패', str(error))
+                return
+            self.count.setText('새로 열린 창에서 계속하세요')
             QTimer.singleShot(1800, self.update_count)
 
 

@@ -285,6 +285,14 @@ def _copy(d):
     d.poly((0.70, 0.30), (0.70, 0.10), (0.14, 0.10), (0.14, 0.70), (0.30, 0.70), closed=False)
 
 
+def _send_table(d):
+    d.poly((0.54, 0.84), (0.08, 0.84), (0.08, 0.16), (0.92, 0.16), (0.92, 0.46), closed=False)
+    d.line(0.08, 0.38, 0.92, 0.38)
+    d.line(0.36, 0.16, 0.36, 0.84)
+    d.line(0.58, 0.68, 0.94, 0.68)
+    d.poly((0.80, 0.54), (0.94, 0.68), (0.80, 0.82), closed=False)
+
+
 def _drag_zoom(d):
     pen = QPen(d.color)
     pen.setWidthF(max(1.0, 0.07 * d.s))
@@ -374,6 +382,7 @@ ICON_PAINTERS = {
     'list': _list,
     'pdf': _pdf,
     'copy': _copy,
+    'send_table': _send_table,
     'drag_zoom': _drag_zoom,
     'chevron_right': _chevron_right,
     'chevron_down': _chevron_down,

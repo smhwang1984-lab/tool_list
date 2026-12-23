@@ -5,7 +5,8 @@ from PyInstaller.utils.hooks import collect_submodules
 
 import os
 
-app_data = [('assets/nc_tool_list.ico', 'assets'), ('sim_shaders', 'sim_shaders')]  # v2.8.0: GPU 절삭 셰이더
+app_data = [('assets/nc_tool_list.ico', 'assets'), ('sim_shaders', 'sim_shaders'),
+            ('catia_table/catia_table_fill.ps1', 'catia_table')]  # v2.8.0: GPU 절삭 셰이더
 
 # v1.10.0: 형상 시뮬레이션 가속(numba)을 배포에 넣는다. 3+2(G68.2)/동시 5축(G43.4)은 3D 복셀
 # 소재라 numba 없이는 수십 배 느려 해상도를 크게 낮춰야 한다. 대신 llvmlite 등으로 배포 폴더가
