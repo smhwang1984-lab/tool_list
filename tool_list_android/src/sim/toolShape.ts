@@ -11,6 +11,8 @@ export interface ToolValues {
   /** 챔퍼 엔드밀(D1X90X6)의 끝날 지름·전각 — 원본 v2.9.1 */
   TIP_D?: number | null;
   ANGLE?: number | null;
+  /** 홀더 이름(BT40-SK16-120) — 충돌 검사용, 원본 v2.9.6 */
+  HOLDER?: string;
 }
 
 const TYPE_FLAT = new Set(['FLAT E/M', 'DYNAMIC E/M']);
@@ -64,6 +66,9 @@ export class ToolShape {
     }
     return entry;
   }
+
+  /** 공구 중심에서 수평 거리 r(<= 반경)인 곳의 팁 기준 높이 (원본 height_at) */
+  heightAt(r: number): number { return this.profile(r); }
 
   /** GPU 셰이더에 넘기는 형상 매개변수. 형상 함수를 직접 만든 공구처럼 모르면 null(CPU 엔진으로 깎아야 한다). */
   profileParams(): ProfileParams | null {
@@ -140,6 +145,7 @@ export function toolShapeMapFromRows(rows: readonly Record<string, unknown>[]): 
     const values: ToolValues = {
       type: String(row.TYPE ?? '').trim(),
       D: num(row.D), FL: num(row.FL), R: num(row.R), SIG: num(row.SIG), PL: num(row.PL), SO: num(row.SO),
+      HOLDER: String(row.HOLDER ?? '').trim(),
     };
     const chamfer = parseChamferName(row.NAME);
     if (chamfer) [values.TIP_D, values.ANGLE] = chamfer;

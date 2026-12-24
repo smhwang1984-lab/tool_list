@@ -234,6 +234,7 @@ export interface ToolShapeValues {
   SIG: number | null;
   PL: number | null;
   SO: number | null;
+  HOLDER: string;
   TIP_D?: number;
   ANGLE?: number;
 }
@@ -254,6 +255,7 @@ export function toolShapeMapFromRows(rows: readonly AnyRow[] | null | undefined)
       SIG: safeFloat(rget(row, 'SIG')),
       PL: safeFloat(rget(row, 'PL')),
       SO: safeFloat(rget(row, 'SO')),
+      HOLDER: pyStrip(pyStr(rget(row, 'HOLDER') || '')),
     };
     const chamfer = parseChamferName(rget(row, 'NAME'));
     if (chamfer) [values.TIP_D, values.ANGLE] = chamfer;

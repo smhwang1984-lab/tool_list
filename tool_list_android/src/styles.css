@@ -527,3 +527,63 @@ dialog.settings::backdrop { background: transparent; }
 
 /* v2.1.1: 오픈소스 라이선스 고지 — 긴 원문을 고정폭으로, 대화상자 안에서만 스크롤 */
 dialog .dlg-body pre.notice-text { margin: 0; font-family: ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ---------- 원본 v2.9.6: 충돌 검사 ---------- */
+.stock-sec { font-weight: 600; padding-top: 12px; border-top: 1px solid var(--border); }
+.viewer-host .v-collision {
+  position: absolute; left: 8px; top: 48px; z-index: 4; width: min(372px, calc(100% - 128px)); max-height: calc(100% - 200px); min-height: 0;
+  display: flex; flex-direction: column; gap: 8px; padding: 12px; color: var(--v-text); font-size: 13px;
+  background: rgba(24, 26, 30, .92); border: 1px solid var(--v-line); border-radius: 12px; overflow: auto;
+}
+.viewer-host .v-collision[hidden] { display: none; }
+.vc-head { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.vc-head b { flex: 1; font-weight: 600; font-variant-numeric: tabular-nums; }
+.v-collision button { min-height: 36px; padding: 0 12px; border: 1px solid var(--v-line-strong); border-radius: 8px; background: transparent; color: var(--v-text); font: inherit; white-space: nowrap; touch-action: manipulation; }
+.v-collision button.primary { background: var(--v-text); border-color: var(--v-text); color: #11141a; }
+.v-collision button.vc-close { width: 36px; padding: 0; margin: -8px; border: 0; color: var(--v-muted); }
+.v-collision button.vc-close svg { width: 16px; height: 16px; stroke: currentColor; }
+.vc-hit { color: #ff8a7a; white-space: pre-line; line-height: 1.4; }
+.vc-list { flex: 0 1 auto; min-height: 72px; max-height: 216px; overflow: auto; }
+.v-collision button.vc-row { display: grid; grid-template-columns: 48px 88px minmax(0, 1fr) auto; gap: 8px; align-items: center; width: 100%; padding: 0 8px 0 0; border: 0; border-radius: 4px; text-align: left; font-variant-numeric: tabular-nums; }
+.v-collision button.vc-row.on { background: rgba(58, 120, 194, .43); }
+.vc-row .n { text-align: right; color: var(--v-muted); }
+.vc-row .t { overflow: hidden; text-overflow: ellipsis; }
+.vc-row .d { color: var(--v-muted); }
+.vc-row .d.hit { color: #ff8a7a; }
+.vc-bar { display: flex; gap: 8px; }
+.vc-foot { display: flex; align-items: flex-start; gap: 8px; }
+.vc-note { flex: 1; min-width: 0; color: var(--v-muted); font-size: 12px; line-height: 1.5; white-space: pre-line; }
+
+dialog.holder { width: min(880px, 96vw); }
+.holder-body { display: flex; flex-direction: column; gap: 12px; white-space: normal; }
+.holder-list { max-height: 136px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; flex: 0 0 auto; }
+.holder-list button { display: grid; grid-template-columns: 40px minmax(0, 1fr) 64px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: center; width: 100%; min-height: 36px; padding: 0 12px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; }
+.holder-list button.on { background: var(--accent); color: var(--accent_text); }
+.holder-list .n { font-variant-numeric: tabular-nums; }
+.holder-list .bad { color: var(--error); }
+.holder-list button.on .bad { color: inherit; }
+.holder-cols { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 16px; align-items: start; }
+.holder-sketch { display: flex; align-items: center; justify-content: center; min-height: 240px; padding: 8px; border-radius: 8px; background: var(--info_bg); color: var(--muted_text); font-size: 13px; text-align: center; }
+.holder-sketch svg { width: 100%; max-height: 360px; }
+.holder-sketch text { font-size: 12px; fill: var(--text); text-anchor: start; }
+.holder-sketch .dim { fill: var(--muted_text); }
+.holder-sketch rect { stroke: var(--border_strong); stroke-width: 1; fill: var(--panel_bg); }
+.holder-sketch rect.tool { fill: var(--border_strong); }
+.holder-sketch .lead { fill: none; stroke: var(--border_strong); stroke-dasharray: 2 2; }
+.holder-sketch .gauge { stroke: var(--accent); stroke-width: 1.5; }
+.holder-sketch .gauge-t { fill: var(--accent); }
+.holder-form, .holder-stages { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.holder-form > b { font-weight: 600; }
+.holder-form > button { align-self: flex-start; }
+.holder-row { display: grid; grid-template-columns: 96px minmax(0, 1fr) minmax(0, 1fr) 56px; gap: 8px; align-items: center; font-size: 13px; }
+.holder-row.head { color: var(--muted_text); font-size: 12px; }
+.holder-row.two { grid-template-columns: 96px minmax(0, 1fr) minmax(0, 1fr); }
+.holder-row.wide { grid-template-columns: 96px minmax(0, 1fr); }
+.holder-row.wide[hidden] { display: none; }
+.holder-row.saved { grid-template-columns: 96px minmax(0, 1fr) auto auto; }
+.holder-form input, .holder-form select, .holder-form button { min-height: 36px; min-width: 0; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--editor_bg); color: var(--editor_text); font: inherit; font-size: 13px; font-variant-numeric: tabular-nums; }
+.holder-form :disabled { opacity: .5; }
+.dlg-foot button:disabled { opacity: .5; }
+.holder-error { color: var(--error); font-size: 13px; }
+.holder-error:empty { display: none; }
+@media (max-width: 640px) { .holder-cols { grid-template-columns: 1fr; } }

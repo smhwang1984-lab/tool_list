@@ -13,6 +13,8 @@ import { createEditor } from './ui/editor';
 import { createSearchBar } from './ui/searchBar';
 import { createMachinePanel } from './ui/machinePanel';
 import { showStockDialog } from './ui/stockDialog';
+import { CollisionController } from './ui/collisionPanel';
+import { showHolderDialog } from './ui/holderDialog';
 import { buildSimProgram, toolpathBounds } from './sim/segments';
 import { toolShapeMapFromRows } from './sim/toolShape';
 import type { SimResolution } from './sim/resolutionKeys';
@@ -104,6 +106,12 @@ const HELP_TEXT = [
   '  프로그램 위쪽 주석 (STOCK SIZE : T50 W95 L385) 이 있으면 치수를 자동으로 읽습니다.',
   '  3D 화면 위 "실시간 형상" 버튼(켜면 초록)을 켜면 재생·커서 위치까지, 끄면 선택한 공정의 끝까지 깎습니다.',
   '  경사면·5축처럼 공구 축이 기운 이동이 있으면 3D 복셀로 깎습니다(자동 해상도는 거칠 수 있음). 선반 소재는 다음 단계입니다.',
+  '',
+  '■ 충돌 검사 (밀링 3축, 소재를 적용하면 자동)',
+  '  홀더와 소재, 급속(G00)과 소재, 공구·홀더와 바이스가 닿는 줄을 3D 화면 왼쪽 위 목록에 보입니다. 재생은 닿는 줄에서 멈춥니다.',
+  '  홀더 이름과 SO는 NC 주석( T1 // D10 F.EM [SO 25.0] // T1 BT40-SK16-120 )에서 읽습니다. 끝의 120은 기준면에서 홀더 끝까지 길이입니다.',
+  '  소재 창의 [홀더 등록]에서 척 종류(SK16 등)마다 단 지름·길이를 한 번 저장하면 계속 씁니다. 기본 2단, 1~6단으로 늘리고 줄일 수 있습니다.',
+  '  치수가 없는 홀더는 "검사 안 함"으로 표시합니다. 경사면·5축, 선반 척, 날 길이를 넘은 자루(생크)는 검사하지 않습니다.',
   '',
   '■ 공정 필터',
   '  목록에서 공정을 여러 개 골라 표시합니다. 전체 / 해제 / Reset.',
@@ -457,6 +465,17 @@ function mount(root: HTMLElement): void {
   // ---------- 동작 ----------
   let lastLatheProgram: LatheProgram | null = null;
   let mode: Mode = 'tool';
+  // 원본 v2.9.6: 충돌 검사 — 화면용 소재 계산과 따로 돈다
+  const lineText = (line: number): string => editor.view.state.doc.line(Math.min(editor.view.state.doc.lines, line + 1)).text;
+  const collision: CollisionController = new CollisionController({
+    lineText,
+    gotoSeq: (seq) => viewer?.gotoSeq(seq),
+    seq: () => viewer?.seq() ?? 0,
+    play: () => viewer?.play(),
+    openHolders: (toolNo) => showHolderDialog(collision, toolNo),
+    onHolders: () => viewer?.refreshTools(),
+  });
+  viewerView.append(collision.root);
   const ensureViewer = (): Promise<void> => {
     viewerLoading ??= import('./viewer/viewer').then((m) => {
       viewer = m.createViewer(viewerView, {
@@ -466,7 +485,11 @@ function mount(root: HTMLElement): void {
           const o = filterPanel.stopOptions();
           return { text: o.stopText, textValue: o.stopTextValue, m00: o.stopM00, m01: o.stopM01 };
         },
-        lineText: (line) => editor.view.state.doc.line(Math.min(editor.view.state.doc.lines, line + 1)).text,
+        lineText,
+        collisionStop: (from, to) => collision.stopSeq(from, to),
+        onCollisionStop: (seq) => collision.showStop(seq),
+        onPlayStart: () => collision.clearStop(),
+        holderOf: (values) => collision.holderOf(values),
         onWebglFailed: (msg) => { fallback2d = createFallback2D(viewerView, msg); },
         onLiveToggle: () => filterPanel.setLive(!filterPanel.liveOn()),
         onSimChange: () => { const has = !!viewer?.simStatus().hasStock; btnStockClear.disabled = !has; btnStl.disabled = !has; },
@@ -494,6 +517,7 @@ function mount(root: HTMLElement): void {
     if (!text.trim()) {
       viewer.setProgram(null, mt);
       viewer.setSimProgram(null, null);
+      collision.setProgram(null);
       lastResult = null;
       filterPanel.setItems([]);
       return;
@@ -509,10 +533,13 @@ function mount(root: HTMLElement): void {
       const geometry = geometryMapFromRows(rows);
       lastLatheProgram = buildLatheProgram(res, geometry);
       viewer.setSimProgram(lastLatheProgram, { kind: 'lathe', res, geometry });
+      collision.setProgram(null);
     } else {
       lastLatheProgram = null;
       const shapes = toolShapeMapFromRows(rows);
-      viewer.setSimProgram(buildSimProgram(res, shapes), { kind: 'mill', res, shapes });
+      const prog = buildSimProgram(res, shapes);
+      viewer.setSimProgram(prog, { kind: 'mill', res, shapes });
+      collision.setProgram({ res, shapes, prog, names });
     }
     // v2.4.7: 일부 공정만 골라 보던 중에 다시 그리면 그 선택을 지킨다(전체/없음이면 전체)
     const before = filterPanel.selectedKeys();
@@ -526,6 +553,7 @@ function mount(root: HTMLElement): void {
   /** 소재를 지우면 숨겨 둔 툴패스 선을 자동으로 다시 보이게 한다 */
   const clearStock = (): void => {
     viewer?.applyStock(null, null, false);
+    collision.setStock(null);
     setPref('sim_toolpath_visible', '1');
     viewer?.setToolpathVisible(true);
     btnStockClear.disabled = true;
@@ -537,6 +565,7 @@ function mount(root: HTMLElement): void {
   const applyStockAuto = (bounds: Parameters<NonNullable<typeof viewer>['applyStock']>[0], res: SimResolution): void => {
     filterPanel.setLive(true);
     viewer?.applyStock(bounds, res, true);
+    collision.setStock(bounds && 'X' in bounds ? bounds : null);
     filterPanel.setPgMatch(true);
   };
   btnStockClear.addEventListener('click', clearStock);
@@ -574,6 +603,12 @@ function mount(root: HTMLElement): void {
         setToolpathVisible: (on) => viewer?.setToolpathVisible(on),
         zoom: (on) => viewer?.setQualityZoom(on) ?? false,
         canZoom: () => viewer?.canQualityZoom() ?? false,
+        collision: {
+          options: () => collision.options,
+          setOptions: (o) => collision.setOptions(o),
+          summary: () => collision.summary(),
+          openHolders: () => showHolderDialog(collision),
+        },
       });
     });
   });

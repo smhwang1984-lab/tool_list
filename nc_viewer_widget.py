@@ -48,6 +48,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+import nc_collision
+import nc_collision_ui
 import nc_modal
 import nc_process_marker
 import nc_tool_marker
@@ -2571,7 +2573,14 @@ class StockDialog(QDialog):
         # 아직 없어 _on_axis_changed가 죽는다 — 생성이 끝날 때까지 막아둔다.
         self._updating = True
 
-        layout = QVBoxLayout(self)
+        # v2.9.6: 왼쪽 = 소재, 오른쪽 = 충돌 검사·바이스. 아래 버튼 줄은 둘이 함께 쓴다.
+        outer = QVBoxLayout(self)
+        columns = QHBoxLayout()
+        columns.setSpacing(24)
+        outer.addLayout(columns)
+        layout = QVBoxLayout()
+        columns.addLayout(layout, 1)
+        columns.addLayout(self._build_collision_column(), 1)
         # v2.4.6: 화면의 "소재 / 가공 시뮬레이션 표시" 체크는 없앴다. 가공 시뮬레이션 켜기/끄기는
         # 뷰어의 [가공형상즉시보기] 버튼이 맡고, [적용] 때 확인해서 전환한다(내부 상태로만 둔다).
         self.enable_check = QCheckBox()
@@ -2706,6 +2715,7 @@ class StockDialog(QDialog):
         zoom_bar.addStretch()
         layout.addLayout(zoom_bar)
 
+        layout.addStretch(1)
         button_bar = QHBoxLayout()
         self.export_button = QPushButton('STL 내보내기...')
         self.export_button.clicked.connect(self._export_stl)
@@ -2717,7 +2727,7 @@ class StockDialog(QDialog):
         self.close_button = QPushButton('닫기')
         self.close_button.clicked.connect(self.hide)
         button_bar.addWidget(self.close_button)
-        layout.addLayout(button_bar)
+        outer.addLayout(button_bar)
 
         for spin in list(self.dim_spins.values()) + list(self.offset_spins.values()):
             spin.valueChanged.connect(self._update_bounds_preview)
@@ -2730,6 +2740,82 @@ class StockDialog(QDialog):
 
         self._load_settings()
         self._update_bounds_preview()
+
+    # -- v2.9.6: 충돌 검사·바이스 ---------------------------------------------
+    def _build_collision_column(self):
+        column = QVBoxLayout()
+        column.setSpacing(8)
+        options = self.viewer.collision_options
+
+        def heading(text):
+            label = QLabel(text)
+            label.setStyleSheet('font-weight: 600;')
+            column.addWidget(label)
+
+        def field(grid, row, text, key, maximum=2000.0):
+            spin = QDoubleSpinBox()
+            spin.setRange(0.0, maximum)
+            spin.setDecimals(2)
+            spin.setSuffix(' mm')
+            spin.setValue(options[key])
+            grid.addWidget(QLabel(text), row, 0)
+            grid.addWidget(spin, row, 1)
+            return spin
+
+        heading('충돌 검사')
+        self.collision_checks = {}
+        for key, text in (('holder', '홀더와 소재'), ('vise', '공구·홀더와 바이스'),
+                          ('rapid', '급속(G00)과 소재'), ('stop', '충돌하면 재생 멈추기')):
+            check = QCheckBox(text)
+            check.setChecked(options[key])
+            column.addWidget(check)
+            self.collision_checks[key] = check
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        self.collision_spins = {'clearance': field(grid, 0, '여유 거리', 'clearance', 50.0)}
+        self.collision_spins['clearance'].setToolTip(
+            '홀더(바이스 검사는 공구 포함)가 이 거리 안으로 가까워지면 목록에 "여유 부족"으로 표시합니다. 재생은 실제로 닿는 곳에서만 멈춥니다.')
+        column.addLayout(grid)
+        holder_button = QPushButton('홀더 등록...')
+        holder_button.clicked.connect(lambda: self.viewer.open_holder_dialog(self.parentWidget()))
+        column.addWidget(holder_button, 0, Qt.AlignLeft)
+        self.collision_label = QLabel('')
+        self.collision_label.setWordWrap(True)
+        column.addWidget(self.collision_label)
+        column.addSpacing(16)
+        heading('바이스')
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        grid.addWidget(QLabel('조 방향'), 0, 0)
+        self.vise_axis_combo = QComboBox()
+        for axis in ('Y', 'X'):
+            self.vise_axis_combo.addItem('%s 방향으로 물림' % axis, axis)
+        self.vise_axis_combo.setCurrentIndex(self.vise_axis_combo.findData(options['vise_axis']))
+        grid.addWidget(self.vise_axis_combo, 0, 1)
+        for row, (key, text) in enumerate((('vise_grip', '물림 깊이'), ('vise_width', '조 폭'),
+                                           ('vise_thick', '조 두께')), start=1):
+            self.collision_spins[key] = field(grid, row, text, key)
+        self.collision_spins['vise_grip'].setToolTip('소재 바닥에서 조 윗면까지 높이')
+        column.addLayout(grid)
+        self._vise_widgets = [self.vise_axis_combo] + [self.collision_spins[k]
+                                                       for k in ('vise_grip', 'vise_width', 'vise_thick')]
+        self.collision_checks['vise'].toggled.connect(self._sync_vise_enabled)
+        self._sync_vise_enabled(options['vise'])
+        note = QLabel('검사 항목은 [적용]을 누르면 반영됩니다. 경사면·5축과 선반은 아직 검사하지 않습니다.')
+        note.setWordWrap(True)
+        column.addWidget(note)
+        column.addStretch(1)
+        return column
+
+    def _sync_vise_enabled(self, checked):
+        for widget in self._vise_widgets:
+            widget.setEnabled(checked)
+
+    def _collision_options(self):
+        options = {key: check.isChecked() for key, check in self.collision_checks.items()}
+        options.update({key: spin.value() for key, spin in self.collision_spins.items()})
+        options['vise_axis'] = self.vise_axis_combo.currentData()
+        return options
 
     # -- v2.2.9: NC 주석 STOCK SIZE -------------------------------------------
     def _set_dims_from_comment(self, dims):
@@ -2970,6 +3056,7 @@ class StockDialog(QDialog):
             QMessageBox.warning(self, '소재 설정', str(exc))
             return
         self.viewer.set_sim_quality(self.quality_combo.currentData())
+        self.viewer.set_collision_options(self._collision_options())
         enabled = self._decide_run_simulation()
         self.enable_check.setChecked(enabled)
         self.viewer.apply_stock_spec(spec, self._resolution_value(), enabled)
@@ -3024,6 +3111,9 @@ class StockDialog(QDialog):
             parts.append('급속 이동(G00) 절삭 경고 %d건' % rapid_count)
         self.status_label.setText(' / '.join(parts))
         self.rapid_button.setVisible(rapid_count > 0)
+        self.apply_button.setStyleSheet(nc_collision_ui.primary_button_style(nc_collision_ui.theme_of(self)))
+        if hasattr(self, 'collision_label'):
+            self.collision_label.setText(self.viewer.collision_summary())
         if hasattr(self, 'zoom_button'):             # 선반 소재 창에는 확대 고정밀이 없다
             zoomed = getattr(self.viewer, 'sim_zoom_region', None) is not None
             self.zoom_button.setEnabled(self.viewer.can_quality_zoom())
@@ -3338,7 +3428,7 @@ class LatheStockDialog(QDialog):
         self._updating = False
 
 
-class NCViewerWidget(QWidget):
+class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
     """Viewer-only widget used inside the main tool-list application."""
 
     # Emitted with the source line index where a clicked process-filter entry begins,
@@ -3356,6 +3446,8 @@ class NCViewerWidget(QWidget):
     line_activated = pyqtSignal(int)
     # v2.3.3: 소재 적용/해제·PG 매칭 전환처럼 [실시간 형상]을 쓸 수 있는지가 바뀔 때.
     sim_state_changed = pyqtSignal()
+    seq_requested = pyqtSignal(int)  # v2.9.6: 충돌 목록에서 고른 실행 위치로 이동
+    play_requested = pyqtSignal()    # v2.9.6: 충돌로 멈춘 뒤 [이어서 재생]
     stock_applied = pyqtSignal()     # v2.6.6: 소재 [적용] 직후 — 앱이 PG 매칭·실시간 형상을 자동으로 켠다
     # v2.6.0: 테이블 회전·지난 경로 숨김 옵션이 바뀌었다(설정 창이 따라 간다).
     view_options_changed = pyqtSignal()
@@ -4326,6 +4418,8 @@ class NCViewerWidget(QWidget):
                 self._rebuild_sim_nodes()
                 self._sim_recompute_for_selection()
                 self._sim_request_mesh_refresh(force=True)
+            elif previous_shape_map != self.tool_shape_map:
+                self.holder_specs_changed()         # v2.9.6: SO·홀더 이름만 바뀐 경우
             self.set_cursor_line(self.current_cursor_line)
             return False
         self.last_source_text = text
@@ -4343,6 +4437,7 @@ class NCViewerWidget(QWidget):
         if overlay is not None:
             overlay.set_projection_checked(None)
         self._rebuild_sim_nodes()
+        self.request_collision_check()
         self.set_cursor_line(self.current_cursor_line)
         return True
 
@@ -4435,6 +4530,7 @@ class NCViewerWidget(QWidget):
         self._sim_seq_keys = np.zeros(0, dtype=np.int64)
         self._sim_tool_shapes = {}
         self._sim_tools = []
+        self._sim_tool_nos = []               # _sim_tools와 같은 순서의 공구 번호
         self._sim_excluded = set()
         self._sim_process_start_seqs = set()
         self._sim_snap_positions = np.zeros(0, dtype=np.int64)
@@ -4480,6 +4576,7 @@ class NCViewerWidget(QWidget):
         self._sim_live_settle_timer.setSingleShot(True)
         self._sim_live_settle_timer.setInterval(self.SIM_LIVE_SETTLE_MS)
         self._sim_live_settle_timer.timeout.connect(self._sim_live_settle)
+        self._init_collision_state()
 
     # -- PG 매칭 실시간 형상(v2.3.3) -------------------------------------------
     def sim_live_active(self):
@@ -4559,6 +4656,7 @@ class NCViewerWidget(QWidget):
         self._sim_cancel_job()
         self._sim_tool_shapes = {}
         self._sim_tools = []
+        self._sim_tool_nos = []
         self._sim_excluded = set()
         self._sim_no_tool_moves = 0
         self._sim_drop_mismatched_stock()
@@ -4596,6 +4694,7 @@ class NCViewerWidget(QWidget):
                 if tool_no not in slot_of_tool:
                     slot_of_tool[tool_no] = len(self._sim_tools)
                     self._sim_tools.append(shape)
+                    self._sim_tool_nos.append(tool_no)
                 slot = slot_of_tool[tool_no]
                 previous = None
                 for node in path_data:
@@ -4803,6 +4902,8 @@ class NCViewerWidget(QWidget):
             seq = self.line_to_seq.get(self.current_cursor_line, self.current_cursor_line)
         self._sim_advance_to_seq(seq)
         self._sim_request_mesh_refresh(force=True)
+        if zoom_region is None:
+            self.request_collision_check()      # 확대 고정밀은 보는 범위만 바뀌므로 다시 검사하지 않는다
         self.sim_state_changed.emit()
         self.stock_applied.emit()
 
@@ -5607,6 +5708,7 @@ class NCViewerWidget(QWidget):
             if item is not None:
                 self.gl_view.removeItem(item)
                 setattr(self, name, None)
+        self.request_collision_check()
         self.sim_status_text = ''
         self._sim_set_progress('')
         self.sim_state_changed.emit()
@@ -7671,7 +7773,8 @@ class NCViewerWidget(QWidget):
         for idx, (process_key, path_data) in enumerate(self.tool_paths.items()):
             tool_no = self.process_tool_map.get(process_key)
             data = nc_tool_marker.marker_for_process(
-                path_data, self.tool_shape_map.get(tool_no), self.line_axis_map)
+                path_data, self.tool_shape_map.get(tool_no), self.line_axis_map,
+                holder=self.holder_solids(tool_no))
             if data is None:
                 continue
             base = tuple(tool_color_for_index(idx))[:3]
@@ -7689,6 +7792,14 @@ class NCViewerWidget(QWidget):
                 self.gl_view.addItem(item)
             self.tool_marker_items[process_key] = [mesh, arrow]
             self._tool_marker_data[process_key] = data
+
+    def _rebuild_tool_markers(self):
+        """v2.9.6: 홀더 치수가 바뀌면 재생 때 보이는 공구 모양만 다시 만든다."""
+        for items in self.tool_marker_items.values():
+            for item in items:
+                self.gl_view.removeItem(item)
+        self._build_tool_markers()
+        self._refresh_tool_marker()
 
     def _hide_tool_markers(self):
         for items in self.tool_marker_items.values():

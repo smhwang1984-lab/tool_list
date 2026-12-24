@@ -5,6 +5,7 @@ import {
   normalizeResolutionKey, resolutionLabel, simResolutionOf, type SimResolution,
 } from '../sim/resolutionKeys';
 import { AXES, DIM_KEYS, StockSpec, parseStockSizeComment, type Axis, type Bounds, type DimKey, type Reference } from '../sim/stock';
+import type { CollisionOptions } from '../sim/collision';
 import type { SimStatus } from '../viewer/simLayer';
 import { el, showDialog, toast } from './dialog';
 
@@ -24,6 +25,8 @@ export interface StockDialogContext {
   canZoom: () => boolean;
   /** 툴패스 선 표시/숨김 */
   setToolpathVisible: (on: boolean) => void;
+  /** 원본 v2.9.6: 충돌 검사 옵션 · 결과 한 줄 · 홀더 등록 창 */
+  collision: { options: () => CollisionOptions; setOptions: (o: CollisionOptions) => void; summary: () => string; openHolders: () => void };
 }
 
 const XY_REFS: [Reference, string][] = [['center', '중심'], ['neg', '-쪽 끝 = 0'], ['pos', '+쪽 끝 = 0']];
@@ -149,7 +152,43 @@ export function showStockDialog(ctx: StockDialogContext): void {
   });
   zoomClearBtn.addEventListener('click', () => { ctx.zoom(false); refreshStatus(); });
   const zoomRow = row('확대 고정밀', zoomBtn, zoomClearBtn);
-  body.append(enableLabel, lineLabel, boundsLabel, note, zoomRow, statusLabel);
+  body.append(enableLabel, lineLabel, boundsLabel, note, zoomRow);
+
+  // ---- 원본 v2.9.6: 충돌 검사 · 바이스 ----
+  const co = ctx.collision.options();
+  const heading = (text: string): HTMLElement => { const h = el('div', { class: 'stock-sec' }); h.textContent = text; return h; };
+  const checks = {} as Record<'holder' | 'vise' | 'rapid' | 'stop', HTMLInputElement>;
+  body.append(heading('충돌 검사'));
+  for (const [key, text] of [['holder', '홀더와 소재'], ['vise', '공구·홀더와 바이스'], ['rapid', '급속(G00)과 소재'], ['stop', '충돌하면 재생 멈추기']] as const) {
+    const label = el('label', { class: 'stock-enable' });
+    checks[key] = el('input', { type: 'checkbox' });
+    checks[key].checked = co[key];
+    label.append(checks[key], document.createTextNode(` ${text}`));
+    body.append(label);
+  }
+  const clearance = num(co.clearance);
+  clearance.title = '홀더(바이스 검사는 공구 포함)가 이 거리 안으로 가까워지면 목록에 "여유 부족"으로 표시합니다. 재생은 실제로 닿는 곳에서만 멈춥니다.';
+  const holderBtn = el('button', { type: 'button' });
+  holderBtn.textContent = '홀더 등록';
+  holderBtn.addEventListener('click', () => ctx.collision.openHolders());
+  const viseAxis = select([['Y', 'Y 방향으로 물림'], ['X', 'X 방향으로 물림']], co.vise_axis);
+  const viseGrip = num(co.vise_grip), viseWidth = num(co.vise_width), viseThick = num(co.vise_thick);
+  viseGrip.title = '소재 바닥에서 조 윗면까지 높이';
+  const single = (r: HTMLElement): HTMLElement => { r.classList.add('single'); return r; };
+  const collisionLabel = el('div', { class: 'stock-status' });
+  const unsupported = el('div', { class: 'stock-note' });
+  unsupported.textContent = '검사 항목은 [적용]을 누르면 반영됩니다. 경사면·5축과 선반은 아직 검사하지 않습니다.';
+  body.append(row('여유 거리(mm)', clearance, holderBtn), collisionLabel, heading('바이스'), single(row('조 방향', viseAxis)),
+    single(row('물림 깊이(mm)', viseGrip)), row('조 폭 / 두께(mm)', viseWidth, viseThick), unsupported, statusLabel);
+  const syncVise = (): void => { for (const i of [viseAxis, viseGrip, viseWidth, viseThick]) i.disabled = !checks.vise.checked; };
+  checks.vise.addEventListener('change', syncVise);
+  syncVise();
+  const readNumber = (input: HTMLInputElement, fallback: number): number => { const v = parseFloat(input.value); return Number.isFinite(v) && v >= 0 ? v : fallback; };
+  const readCollision = (): CollisionOptions => ({
+    holder: checks.holder.checked, vise: checks.vise.checked, rapid: checks.rapid.checked, stop: checks.stop.checked,
+    clearance: readNumber(clearance, co.clearance), vise_axis: viseAxis.value === 'X' ? 'X' : 'Y',
+    vise_grip: readNumber(viseGrip, co.vise_grip), vise_width: readNumber(viseWidth, co.vise_width), vise_thick: readNumber(viseThick, co.vise_thick),
+  });
 
   const readSpec = (): StockSpec => {
     const dims = {} as Record<DimKey, number>;
@@ -168,6 +207,7 @@ export function showStockDialog(ctx: StockDialogContext): void {
   };
   const refreshStatus = (): void => {
     const st = ctx.status();
+    collisionLabel.textContent = ctx.collision.summary();
     zoomBtn.disabled = !ctx.canZoom();
     zoomClearBtn.hidden = !st.zoom;
     const parts: string[] = [];
@@ -239,6 +279,7 @@ export function showStockDialog(ctx: StockDialogContext): void {
         // 못 쓰는 gpu 키가 와도(저장값 등) normalize 가 기본 엔진 자동으로 바로잡는다.
         const res = simResolutionOf(normalizeResolutionKey(resSelect.value));
         save();
+        ctx.collision.setOptions(readCollision());
         ctx.apply(spec, res, enable.checked);
         return true;
       },

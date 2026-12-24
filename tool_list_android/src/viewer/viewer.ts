@@ -25,6 +25,7 @@ import { emptyState, feedUnit, groupTable, M_CATEGORIES, summaryText, type Modal
 import { cutGroups, groupAt, type CutGroup } from './entryArrow';
 import { buildToolGeometry } from './toolMesh';
 import { toolShapeFromValues, type ToolValues } from '../sim/toolShape';
+import type { Solid } from '../core/holderSpec';
 import { RAPID_MOVE_COLOR, sceneBounds, segmentBuckets, toolColorForIndex } from './segments';
 
 const RAPID_LINE_BASE_WIDTH = 1.5;
@@ -50,6 +51,12 @@ export interface ViewerHooks {
   lineText?: (line: number) => string;
   /** "실시간 형상" 버튼을 누름 → 호출 쪽이 켜고 끈 뒤 setSimLive 로 알려 준다 */
   onLiveToggle?: () => void;
+  /** 원본 v2.9.6: 재생이 (from, to] 를 지날 때 충돌로 멈출 seq(없으면 null) · 멈춘 뒤 알림 · 재생 시작 알림 */
+  collisionStop?: (from: number, to: number) => number | null;
+  onCollisionStop?: (seq: number) => void;
+  onPlayStart?: () => void;
+  /** 공구 모양에 붙여 그릴 홀더 원통(공구 끝 = 0) */
+  holderOf?: (values: ToolValues) => Solid[] | null;
   /** 가공 형상 상태가 바뀜(진행·적용) */
   onSimChange?: () => void;
 }
@@ -65,6 +72,11 @@ export interface Viewer {
   resize(): void;
   reset(): void;
   togglePlay(): void;
+  play(): void;
+  /** 재생을 멈추고 실행 위치로 이동(입력창도 그 줄로) */
+  gotoSeq(seq: number): void;
+  /** 홀더 치수가 바뀜 → 공구 모양을 다시 만든다 */
+  refreshTools(): void;
   jumpTool(dir: -1 | 1): void;
   /** 위치 찍기 모드가 켜져 있으면 끄고 true */
   cancelPick(): boolean;
@@ -174,7 +186,7 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
     if (toolGeoCache.has(toolNo)) return toolGeoCache.get(toolNo)!;
     const v = toolValues?.get(toolNo);
     const shape = v ? toolShapeFromValues(v) : null;
-    const g = shape ? buildToolGeometry(shape) : null;
+    const g = shape ? buildToolGeometry(shape, hooks.holderOf?.(v!) ?? null) : null;
     if (g && shape) g.userData.radius = shape.radius;
     toolGeoCache.set(toolNo, g);
     return g;
@@ -1188,6 +1200,7 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
     virtualTime = elapsedSecondsAtSeq(result, seqNow, sortedKeys);
     lastFrame = performance.now();
     playing = true;
+    hooks.onPlayStart?.();
     bPlay.innerHTML = icon('pause');
   };
   bPlay.addEventListener('click', () => (playing ? stopPlaying() : startPlaying()));
@@ -1239,6 +1252,9 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
         next++;
         // 같은 줄이 여러 seq 로 이어질 때(G80·사이클 줄 등) 줄에 들어설 때 한 번만 멈춘다 — 재생을 다시 눌렀을 때 같은 줄에서 또 멈춰 진행이 안 되던 문제
         if (lineAtSeq(result, next) !== lineAtSeq(result, next - 1) && shouldStop(next)) { showSeq(next, true); stopPlaying(); next = -1; break; }
+        if (hooks.collisionStop?.(next - 1, next) === next) { // 원본 v2.9.6: 홀더·바이스·급속 충돌
+          showSeq(next, true); stopPlaying(); hooks.onCollisionStop?.(next); next = -1; break;
+        }
         // 원본 v2.6.7: 회전축 인덱스 줄에서 한 번 멈춰 회전을 보인다(다 돌 때까지 아래에서 기다린다)
         if (tableRotationChangesAt(next)) break;
         if (next - startSeq > 20000) break;
@@ -1301,6 +1317,9 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
     resize,
     reset() { stopPlaying(); showSeq(0, true); setProjection(lathe ? 'LATHE' : 'XY'); },
     togglePlay() { if (playing) stopPlaying(); else startPlaying(); },
+    play() { if (!playing) startPlaying(); },
+    gotoSeq(s) { stopPlaying(); showSeq(s, true); hooks.onPick?.(result ? lineAtSeq(result, s) : 0); },
+    refreshTools() { toolGeoCache.clear(); showSeq(seqNow, false); },
     jumpTool,
     cancelPick() {
       if (!pickMode) return false;

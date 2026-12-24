@@ -6,6 +6,8 @@ import { toolShapeFromValues, type ToolShape, type ToolValues } from './toolShap
 export interface SimProgram {
   seg: SimSegments;
   tools: (ToolShape | null)[];
+  /** tools 와 같은 순서의 공구 번호 */
+  toolNos: string[];
   /** 공정마다 첫 절삭 선분 번호(스냅샷 위치) */
   snapPositions: number[];
   /** 'voxel' 이면 공구 축이 기운 절삭 이동이 있어 3D 소재가 필요하다(원본 sim_engine '3d') */
@@ -33,6 +35,7 @@ export function buildSimProgram(res: ToolpathResult, shapeMap: ReadonlyMap<strin
   const shapes = new Map<string, ToolShape | null>();
   const excluded = new Set<string>();
   const tools: (ToolShape | null)[] = [];
+  const toolNos: string[] = [];
   const slotOf = new Map<string, number>();
   let noToolMoves = 0;
   const rows: { p0: Vec3; p1: Vec3; seq1: number; src: number; rapid: boolean; slot: number; color: number; tilt: boolean; a0: Vec3; a1: Vec3 }[] = [];
@@ -51,7 +54,7 @@ export function buildSimProgram(res: ToolpathResult, shapeMap: ReadonlyMap<strin
       if (!toolNo) noToolMoves += path.filter((n) => n.valid && n.type !== 'G00').length;
       continue;
     }
-    if (!slotOf.has(toolNo)) { slotOf.set(toolNo, tools.length); tools.push(shape); }
+    if (!slotOf.has(toolNo)) { slotOf.set(toolNo, tools.length); tools.push(shape); toolNos.push(toolNo); }
     const slot = slotOf.get(toolNo)!;
     let prev: (typeof path)[number] | null = null;
     for (const node of path) {
@@ -93,7 +96,7 @@ export function buildSimProgram(res: ToolpathResult, shapeMap: ReadonlyMap<strin
     if (!colorFirst.has(r.color)) colorFirst.set(r.color, m);
   });
   const snapPositions = [...colorFirst.values()].sort((a, b) => a - b);
-  return { seg, tools, snapPositions, engine: cutTilted > 0 ? 'voxel' : 'zmap', tilted, axes0, axes1, excluded: [...excluded], noToolMoves };
+  return { seg, tools, toolNos, snapPositions, engine: cutTilted > 0 ? 'voxel' : 'zmap', tilted, axes0, axes1, excluded: [...excluded], noToolMoves };
 }
 
 /** 절삭 이송(G01/G02/G03) 노드의 XYZ 범위 + 여유(mm). 없으면 null (원본 toolpath_bounds) */

@@ -15,11 +15,12 @@ INCLUDE_NUMBA = os.environ.get('NC_INCLUDE_NUMBA', '1').strip() != '0'
 numba_imports = []
 numba_excludes = []
 if INCLUDE_NUMBA:
-    numba_imports = ['nc_sim_numba', 'numba', 'llvmlite']
+    numba_imports = ['nc_sim_numba', 'nc_collision_numba', 'numba', 'llvmlite']
     # numba는 캐시(cache=True)와 컴파일에 커널 소스 파일 경로가 필요하다 — 소스를 데이터로 동봉한다.
     app_data.append(('nc_sim_numba.py', '.'))
+    app_data.append(('nc_collision_numba.py', '.'))
 else:
-    numba_excludes = ['numba', 'llvmlite', 'nc_sim_numba']
+    numba_excludes = ['numba', 'llvmlite', 'nc_sim_numba', 'nc_collision_numba']
 
 # v2.7.0: 오픈소스 라이선스 고지문(요약 + 설치된 패키지의 라이선스 원문)을 빌드 때 만들어
 # 배포 폴더 _internal/licenses/THIRD_PARTY_NOTICES.txt로 넣는다. About → 오픈소스 라이선스 고지.
@@ -47,6 +48,8 @@ viewer_hiddenimports = [
     # v2.9.0: 초고정밀 형상 엔진(솔리드 불리언, 오픈소스 Manifold). manifold3d가 없으면 그 항목만 흐리게 둔다.
     'nc_sim_mesh', 'manifold3d',
     'nc_tool_marker',
+    # v2.9.6: 충돌 검사와 홀더 사양.
+    'nc_holder', 'nc_collision', 'nc_collision_ui',
     # v2.1.0: 선반 인서트·홀더 ISO 규격표와 툴리스트 자동 입력(순수 파이썬, Qt 비의존).
     'lathe_insert_spec',
     # v2.2.0: 선반 형상 시뮬레이션 엔진(선삭 축대칭 + 턴밀 하이브리드, Qt 비의존).

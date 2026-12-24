@@ -353,7 +353,13 @@ def _filter(d):
     d.poly((0.10, 0.16), (0.90, 0.16), (0.58, 0.52), (0.58, 0.86), (0.42, 0.76), (0.42, 0.52))
 
 
+def _close(d):
+    d.line(0.24, 0.24, 0.76, 0.76)
+    d.line(0.76, 0.24, 0.24, 0.76)
+
+
 ICON_PAINTERS = {
+    'close': _close,
     'folder': _folder,
     'folder_open': _folder_open,
     'folder_add': _folder_add,

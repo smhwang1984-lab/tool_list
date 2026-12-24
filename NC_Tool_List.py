@@ -31,11 +31,12 @@ from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Table, T
 
 import app_update
 import lathe_insert_spec
+import nc_holder
 import sumpath_license
 import third_party_notices
 
 
-APP_VERSION = '2.9.5'
+APP_VERSION = '2.9.6'
 APP_NAME = 'Sum Path'
 APP_BUILD_DATE = '2026-12-24'
 APP_CREATOR = 'Hwang.seonmun'
@@ -2062,6 +2063,7 @@ def tool_shape_map_from_rows(rows):
             'SIG': _safe_float(row.get('SIG')),
             'PL': _safe_float(row.get('PL')),
             'SO': _safe_float(row.get('SO')),
+            'HOLDER': str(row.get('HOLDER') or '').strip(),      # v2.9.6: 충돌 검사용 홀더 이름
         }
         chamfer = lathe_insert_spec.parse_chamfer_name(row.get('NAME', ''))
         if chamfer:
@@ -3257,6 +3259,7 @@ else:
             store_dir = Path(_root) if _root is not None else settings_path().parent
             self.lathe_store = lathe_insert_spec.LatheSpecStore(
                 lathe_insert_spec.specs_path(store_dir))
+            self.holder_specs_path = nc_holder.holder_specs_path(store_dir)
             self._lathe_notice = ''
             self.metadata = {key: '' for key in METADATA_ALIASES}
             self.current_file_path = None
@@ -4067,6 +4070,11 @@ else:
                 playback_bar.set_speed(self.play_speed)
             if hasattr(self.viewer, 'sim_state_changed'):
                 self.viewer.sim_state_changed.connect(self._refresh_sim_live_ui)
+            if hasattr(self.viewer, 'set_holder_store'):
+                # v2.9.6: 홀더 치수는 선반 스펙과 같은 사용자 설정 폴더에 저장해 계속 쓴다.
+                self.viewer.set_holder_store(nc_holder.HolderSpecStore(self.holder_specs_path))
+                self.viewer.seq_requested.connect(self._on_collision_seq_requested)
+                self.viewer.play_requested.connect(self.start_playback)
             if hasattr(self.viewer, 'stock_applied'):
                 self.viewer.stock_applied.connect(self._on_stock_applied)
             if hasattr(self.viewer, 'set_sim_live_enabled'):
@@ -4268,6 +4276,12 @@ else:
             '  목록에서 여러 공정을 선택해 3D 화면에 표시할 경로를 고를 수 있습니다.\n'
             '  항목을 클릭하면 해당 공정의 첫 줄로 프로그램 커서가 이동합니다.\n'
             '  전체 / 해제 버튼으로 한 번에 모두 선택하거나 해제할 수 있습니다.\n'
+            '\n'
+            '■ 충돌 검사 (밀링 3축, 소재를 적용하면 자동)\n'
+            '  홀더와 소재, 급속(G00)과 소재, 공구·홀더와 바이스가 닿는 줄을 3D 화면 왼쪽 위 목록에 보입니다. 재생은 닿는 줄에서 멈춥니다.\n'
+            '  홀더 이름과 SO는 NC 주석( T1 // D10 F.EM [SO 25.0] // T1 BT40-SK16-120 )에서 읽습니다. 끝의 120은 기준면에서 홀더 끝까지 길이입니다.\n'
+            '  소재 창의 [홀더 등록]에서 척 종류(SK16 등)마다 단 지름·길이를 한 번 저장하면 계속 씁니다. 기본 2단, 1~6단으로 늘리고 줄일 수 있습니다.\n'
+            '  치수가 없는 홀더는 "검사 안 함"으로 표시합니다. 경사면·5축, 선반 척, 날 길이를 넘은 자루(생크)는 검사하지 않습니다.\n'
             '\n'
             '■ 소재 설정 (Viewer 모드 밀링, "소재" 버튼)\n'
             '  프로그램 상단 주석 (STOCK SIZE : T50 W95 L385)이 있으면 소재 설정 창의 T/W/L 칸을\n'
@@ -5380,6 +5394,11 @@ else:
                 self.viewer.set_sim_live_enabled(checked)
             self._refresh_sim_live_ui()
 
+        def _on_collision_seq_requested(self, seq):
+            """v2.9.6: 충돌 목록에서 고른 곳으로 이동. 재생 중이었으면 멈춘다."""
+            self.pause_playback()
+            self._goto_seq(seq)
+
         def _on_stock_applied(self):
             """v2.6.6: 소재 [적용] 직후 PG 매칭과 실시간 형상을 자동으로 켠다 — 작업자가 빠뜨려
             시뮬레이션이 안 보이는 실수를 막는다. [가공형상 즉시 보기]는 뷰어가 이미 꺼 둔다."""
@@ -5428,6 +5447,8 @@ else:
                 return
             self._play_carry = 0.0
             self._dwell_remaining = 0.0
+            if hasattr(self.viewer, 'clear_collision_stop'):
+                self.viewer.clear_collision_stop()
             # v1.7.6: 재생을 이어갈 seq 기준점을 지금 커서 위치로 맞춘다 —
             # 정지 상태에서 사용자가 필터/방향키/클릭으로 다른 곳에 커서를
             # 두고 다시 재생을 누르면 그 자리에서부터 이어져야 한다.
@@ -5513,12 +5534,17 @@ else:
             dwell_seq = None
             rotate_seq = None
             rotate_at = getattr(self.viewer, 'table_rotation_changes_at', None)
+            collision_at = getattr(self.viewer, 'collision_stop_seq', None)
+            collision_seq = collision_at(current_seq, target_seq) if collision_at is not None else None
             for seq in range(current_seq + 1, target_seq + 1):
                 block = document.findBlockByNumber(self.viewer.line_at_seq(seq))
                 if block.isValid() and line_stops_playback(
                     block.text(), needle, stop_text, stop_m00, stop_m01
                 ):
                     stop_seq = seq
+                    break
+                if seq == collision_seq:
+                    stop_seq = seq                # v2.9.6: 홀더·바이스·급속 충돌
                     break
                 if dwell_at is not None and dwell_at(seq) > 0.0:
                     dwell_seq = seq
@@ -5543,6 +5569,8 @@ else:
                     self.viewer.table_anim_speed = None
             if stop_seq is not None or destination >= total - 1:
                 self.pause_playback()
+                if collision_seq is not None and destination == collision_seq:
+                    self.viewer.show_collision_stop(collision_seq)
             elif dwell_seq is not None:
                 self._dwell_remaining = dwell_at(dwell_seq)
                 self._play_carry = 0.0

@@ -31,7 +31,7 @@ def _frame(axis):
     return u, v
 
 
-def tool_profile(shape, body_length=None):
+def tool_profile(shape, body_length=None, holder=None):
     """(반경, 팁에서의 높이) 점 목록 — 중심(0,0)에서 시작해 날끝 둘레를 지나 몸통 윗면까지."""
     radius = shape.radius
     steps = np.linspace(0.0, radius, PROFILE_STEPS + 1)
@@ -40,17 +40,24 @@ def tool_profile(shape, body_length=None):
     top = float(body_length) if body_length else float(shape.length)
     top = max(top, float(heights[-1]) + radius * 0.5)
     pts = [(float(r), float(h)) for r, h in zip(steps, heights)]
+    if holder:
+        # v2.9.6: 홀더 원통 [(반경, 아랫면, 윗면)](공구 끝 = 0). 자루는 홀더 끝까지 잇는다.
+        pts.append((radius, max(holder[0][1], float(heights[-1]))))
+        for solid_radius, bottom, solid_top in holder:
+            pts.extend([(float(solid_radius), float(bottom)), (float(solid_radius), float(solid_top))])
+        pts.append((0.0, float(holder[-1][2])))
+        return pts
     pts.append((radius, top))
     pts.append((0.0, top))
     return pts
 
 
-def build_tool_mesh(shape, tip, axis=(0.0, 0.0, 1.0), body_length=None):
+def build_tool_mesh(shape, tip, axis=(0.0, 0.0, 1.0), body_length=None, holder=None):
     """공구 회전체 메시. 반환: (verts (N,3) float32, faces (M,3) int32)."""
     tip = np.asarray(tip, dtype=np.float64)
     axis = _unit(axis)
     u, v = _frame(axis)
-    prof = tool_profile(shape, body_length)
+    prof = tool_profile(shape, body_length, holder)
     angles = np.linspace(0.0, 2.0 * np.pi, SEGMENTS, endpoint=False)
     ring_dirs = np.outer(np.cos(angles), u) + np.outer(np.sin(angles), v)
     verts = []
@@ -165,8 +172,9 @@ def group_at(groups, seq):
     return found
 
 
-def marker_for_process(path_data, values, axis_of_line=None):
+def marker_for_process(path_data, values, axis_of_line=None, holder=None):
     """공정 하나의 마커 데이터. values = 툴리스트 공구값(type/D/FL/R/SIG/PL/SO).
+    holder = 등록된 홀더 원통 목록(없으면 공구만 그린다).
 
     공구 모양은 재생(PG 매칭) 때만 보이므로, 메시는 원점·+Z 기준으로 한 번만 만들고
     재생 위치마다 placement_matrix로 옮긴다.
@@ -186,5 +194,5 @@ def marker_for_process(path_data, values, axis_of_line=None):
         faces = np.array([[0, 1, 2]], dtype=np.int32)
         return {'verts': verts, 'faces': faces, 'groups': groups, 'has_shape': False}
     body = max(shape.cut_length, shape.radius * 2.0)
-    verts, faces = build_tool_mesh(shape, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), body)
+    verts, faces = build_tool_mesh(shape, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), body, holder)
     return {'verts': verts, 'faces': faces, 'groups': groups, 'has_shape': True}
