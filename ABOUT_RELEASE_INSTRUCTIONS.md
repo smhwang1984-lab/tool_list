@@ -47,7 +47,22 @@ Last updated: 2026-11-05 (NC_Tool_List v2.3.0 — 로컬 v2.2.9(STOCK SIZE)와 G
 
 ## Version history
 
-### 2026-12-23 (latest, 데스크톱 v2.9.3 / 안드로이드 v2.3.1 그대로)
+### 2026-12-24 (latest, 데스크톱 v2.9.4 / 안드로이드 v2.3.2)
+
+- Version: 데스크톱 2.9.3 → 2.9.4, 안드로이드 2.3.1 → 2.3.2.
+- Summary: **기본(CPU) 엔진이 경사 이동을 실제보다 깊게 깎던 오차 수정** (`PLAN_sim_accuracy_and_collision.md` 1단계).
+  - Z와 XY가 함께 변하는 이동을 조각으로 나눠 낮은 끝 Z로 깎던 방식을, 칸마다 최저점을 식으로 구하는 방식으로 바꿨다. 형상을 직접 만든 공구만 예전 방식을 쓴다.
+  - 곡면 경로(D10, 격자 0.3125mm)에서 GPU 기준과의 평균 차이: 볼 -0.058 → 0.000mm, 코너 R1 -0.052 → 0.000mm, 평 -0.028 → 0.000mm.
+  - 계산 시간(같은 경로, numba, 격자 0.2mm): 볼 361 → 128ms, 평 355 → 77ms, 코너 R1 384 → 317ms. 격자 0.3125mm의 코너 R1은 102 → 146ms로 늘었다.
+  - 수평·수직 이동, GPU·초고정밀·3D 복셀·선반 엔진은 그대로다.
+- Open source: 변경 없음.
+- 확인: 경사·나선 골든 `zmap3_ramp` 추가(SOURCE_REV c4094e2). pytest 1022 통과, 2 건너뜀, 파일 연결 등록/해제 1건 실패(이전과 같은 실패). 안드로이드 404 통과. 사용자 동작 확인 전.
+  - 시험 참고: `test_v241_pick_button.py`는 단독 실행하면 비정상 종료하고 다른 뷰어 시험 뒤에서는 통과한다. `test_ui_refresh.py`의 창 최대화 시험은 가끔 실패한다. 둘 다 v2.9.3에서도 같다.
+- Installer/package status: **설치본·APK 생성 완료.**
+  - `installer/NC_Tool_List_Setup_v2.9.4.exe` SHA-256 5F42619D3B9E309EE2EE87C300BA9729AFA14D8A3EFE3284442FE84A520AA07E (dist exe 파일 버전 2.9.4.0, 실행 14초 유지 확인)
+  - `tool_list_android/out/SumPath_v2.3.2.apk` SHA-256 6A6EEA81D0F5DD00DE56B53F27C1E95BC99910DD64277BF7808EE96023232BF2
+
+### 2026-12-23 (데스크톱 v2.9.3 / 안드로이드 v2.3.1 그대로)
 
 - Version: 데스크톱 2.9.2 → 2.9.3. 안드로이드는 2.3.1 그대로(CATIA 입력은 데스크톱 전용이고 계산 로직은 바뀌지 않음).
 - Summary: **[CATIA로 보내기] 입력 규칙을 CATIA 매크로 `02_ToolList_ToTable.CATScript`에 맞춤.**

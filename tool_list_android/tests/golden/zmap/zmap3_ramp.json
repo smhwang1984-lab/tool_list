@@ -1,0 +1,1 @@
+{"file": "zmap3_ramp.nc", "bounds": {"X": [-7.0, 36.0], "Y": [-28.98816037056963, 34.98816037056963], "Z": [-9.0, 3.0]}, "resolution": 0.5, "nx": 87, "ny": 129, "segments": 160, "tilted": 0, "cut": true, "rapid_warnings": []}
