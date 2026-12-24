@@ -8,8 +8,9 @@ tests/test_nc_sim.py 가 비교한다.
 방식: 선분 하나를 격자의 각 칸에서 "선분까지의 수평 거리 d"로 본다. 칸 높이는
 min(현재, 공구 팁 Z + h(d))로 갱신한다(h = 공구 프로파일, 반경 밖은 닿지 않음).
 샘플 위치를 격자에 맞춰 커널을 찍는 방식(v1.9.1)보다 연산이 적고 맞춤 오차가 없다.
-Z가 변하는 선분은 Z 변화가 격자 간격의 SUB_Z 이하가 되도록 잘게 나눠 각 조각을
-같은 Z(조각 양끝 중 낮은 쪽)로 처리한다.
+Z가 변하는 선분(경사)은 칸마다 z(t) + h(d(t))가 가장 낮은 지점을 식으로 바로 구한다
+(_stamp_sloped, v2.9.4). 형상 매개변수를 모르는 공구만 예전처럼 Z 변화가 격자 간격의
+SUB_Z 이하인 조각으로 나눠 조각마다 낮은 쪽 Z를 쓴다(조각 크기만큼 더 깊게 깎인다).
 """
 
 import math
@@ -71,11 +72,98 @@ def _stamp(heights, color_ids, x0, y0, res, zlo32, ax, ay, bx, by, z,
     return lowered
 
 
+CORNER_ITER = 24      # 코너 R 공구 최저점 이분법 횟수 (nc_sim.CORNER_ITER와 같아야 함)
+
+
+@njit(cache=True, nogil=True)
+def _low_offset(kind, a, b, m, dp2, r2):
+    """경사 이동에서 칸의 최저점이 수선의 발에서 내리막 쪽으로 얼마나(mm) 떨어져 있나.
+    nc_sim._low_offset_numpy와 같은 식. m = |dz|/수평 길이, dp2 = 칸-직선 거리의 제곱."""
+    if kind == 0:                                   # 평바닥: 닿는 구간의 낮은 끝
+        return np.inf
+    if kind == 1:
+        if a <= 1e-9:                               # 볼
+            return m * math.sqrt(max(b * b - dp2, 0.0) / (1.0 + m * m))
+        lo = math.sqrt(max(a * a - dp2, 0.0))       # 평평한 바닥 안에서는 계속 내려간다
+        hi = math.sqrt(max(r2 - dp2, 0.0))
+        for _ in range(CORNER_ITER):
+            u = 0.5 * (lo + hi)
+            d = math.sqrt(dp2 + u * u)
+            w = d - a
+            den = b * b - w * w
+            if den <= 0.0 or (w > 0.0 and w * u >= m * d * math.sqrt(den)):
+                hi = u
+            else:
+                lo = u
+        return 0.5 * (lo + hi)
+    flat = 0.0 if kind == 2 else a                  # 2 원뿔(a = 기울기) / 3 챔퍼(a = 평평한 반경, b = 기울기)
+    slope = a if kind == 2 else b
+    if slope <= m:
+        return np.inf
+    return max(m * math.sqrt(dp2 / (slope * slope - m * m)), math.sqrt(max(flat * flat - dp2, 0.0)))
+
+
+@njit(cache=True, nogil=True)
+def _stamp_sloped(heights, color_ids, x0, y0, res, zlo32, ax, ay, az, bx, by, bz,
+                  lut, base, radius, inv_step, kind, pa, pb, color):
+    """경사 선분을 칸마다 정확히 훑는다(nc_sim._stamp_sloped_numpy와 같은 식). 깎인 칸이 있으면 True."""
+    ny = heights.shape[0]
+    nx = heights.shape[1]
+    dx = bx - ax
+    dy = by - ay
+    dz = bz - az
+    len2 = dx * dx + dy * dy
+    length = math.sqrt(len2)
+    m = abs(dz) / length
+    down = 1.0 if dz < 0.0 else -1.0
+    r2 = radius * radius + 1e-9
+    last = np.int64(math.ceil(radius * inv_step - 1e-6))
+    ix0 = max(np.int64(math.floor((min(ax, bx) - radius - x0) / res)), 0)
+    ix1 = min(np.int64(math.ceil((max(ax, bx) + radius - x0) / res)), nx - 1)
+    iy0 = max(np.int64(math.floor((min(ay, by) - radius - y0) / res)), 0)
+    iy1 = min(np.int64(math.ceil((max(ay, by) + radius - y0) / res)), ny - 1)
+    lowered = False
+    for yy in range(iy0, iy1 + 1):
+        py = (y0 + yy * res) - ay
+        for xx in range(ix0, ix1 + 1):
+            px = (x0 + xx * res) - ax
+            foot = (px * dx + py * dy) / len2
+            fx = px - foot * dx
+            fy = py - foot * dy
+            dp2 = fx * fx + fy * fy
+            if dp2 > r2:
+                continue
+            half = math.sqrt(r2 - dp2) / length      # 공구 안에 드는 t 구간 = foot ± half
+            lo = max(foot - half, 0.0)
+            hi = min(foot + half, 1.0)
+            if lo > hi:
+                continue
+            # 이 칸에서 나올 수 있는 가장 낮은 값(팁 높이)이 이미 깎인 높이 이상이면 볼 것이 없다
+            if az + dz * (hi if dz < 0.0 else lo) >= heights[yy, xx]:
+                continue
+            t = foot + down * _low_offset(kind, pa, pb, m, dp2, r2) / length
+            t = min(max(t, lo), hi)
+            qx = px - t * dx
+            qy = py - t * dy
+            pos = math.sqrt(qx * qx + qy * qy) * inv_step
+            k = min(np.int64(pos), last)
+            frac = pos - k
+            h = lut[base + k] * (1.0 - frac) + lut[base + k + 1] * frac
+            v = np.float32(az + dz * t + h)
+            if v < zlo32:
+                v = zlo32
+            if v < heights[yy, xx]:
+                heights[yy, xx] = v
+                color_ids[yy, xx] = color
+                lowered = True
+    return lowered
+
+
 @njit(cache=True, nogil=True)
 def cut_chunk(heights, color_ids, x0, y0, res, zlo, ztop, P0, P1, tool_idx, color,
-              lut, loff, lrad, linv, hit):
+              lut, loff, lrad, linv, lprof, hit):
     """선분 묶음(P0[m] -> P1[m])을 순서대로 깎는다. hit[m]은 그 선분이 실제로
-    소재를 깎았는지."""
+    소재를 깎았는지. lprof[t] = 공구 형상 (종류, a, b), 모르면 종류 = -1."""
     zlo32 = np.float32(zlo)
     for m in range(P0.shape[0]):
         t = tool_idx[m]
@@ -92,14 +180,20 @@ def cut_chunk(heights, color_ids, x0, y0, res, zlo, ztop, P0, P1, tool_idx, colo
         dx = bx - ax
         dy = by - ay
         dz = bz - az
-        if dx * dx + dy * dy < 1e-18:
-            n_sub = 1                     # 수직 이동 — 낮은 끝점 한 번이면 된다
+        sloped = dz != 0.0 and dx * dx + dy * dy >= 1e-18
+        if not sloped:
+            n_sub = 1                     # 수평 이동, 또는 수직 이동(낮은 끝점 한 번이면 된다)
         else:
             n_sub = min(max(1, np.int64(math.ceil(abs(dz) / (res * SUB_Z)))), MAX_SUB)
         c = color[m]
         base = loff[t]
         radius = lrad[t]
         inv_step = linv[t]
+        kind = np.int64(lprof[t, 0])
+        if sloped and kind >= 0:
+            hit[m] = _stamp_sloped(heights, color_ids, x0, y0, res, zlo32, ax, ay, az, bx, by, bz,
+                                   lut, base, radius, inv_step, kind, lprof[t, 1], lprof[t, 2], c)
+            continue
         any_low = False
         for k in range(n_sub):
             ta = k / n_sub

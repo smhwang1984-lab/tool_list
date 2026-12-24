@@ -330,6 +330,7 @@ def numba_available():
     return _load_numba() is not None
 
 
+# 경사 이동을 조각으로 나누는 것은 형상 매개변수를 모르는 공구(profile_params() = None)뿐이다(v2.9.4).
 SUB_Z = 0.25          # 조각당 최대 Z 변화 = 격자 간격 x SUB_Z (nc_sim_numba.SUB_Z와 같아야 함)
 MAX_SUB = 400
 
@@ -368,6 +369,80 @@ def _stamp_numpy(stock, ax, ay, bx, by, z, lut, radius, inv_step, color, zlo32):
     new = (z + h).astype(np.float32)
     np.maximum(new, zlo32, out=new)
     sub = heights[iy0:iy1 + 1, ix0:ix1 + 1]
+    low = inside & (new < sub)
+    np.copyto(sub, new, where=low)
+    np.copyto(stock.color_ids[iy0:iy1 + 1, ix0:ix1 + 1], color, where=low)
+    return bool(low.any())
+
+
+CORNER_ITER = 24      # 코너 R 공구 최저점 이분법 횟수 (nc_sim_numba.CORNER_ITER와 같아야 함)
+
+
+def _low_offset_numpy(params, m, dp2, r2):
+    """경사 이동에서 칸의 최저점이 수선의 발에서 내리막 쪽으로 얼마나(mm) 떨어져 있나.
+
+    내리막 쪽 거리 u에서 높이는 -m*u + h(sqrt(dp2 + u²)) + 상수이고 h가 볼록이라, 기울기가 0이 되는
+    u 하나가 답이다(구간을 벗어나면 호출부가 구간 끝으로 자른다). m = |dz|/수평 길이."""
+    kind, a, b = int(params[0]), params[1], params[2]
+    if kind == PROFILE_FLAT:                        # 닿는 구간의 낮은 끝
+        return np.full_like(dp2, np.inf)
+    if kind == PROFILE_CORNER:
+        if a <= 1e-9:                               # 볼
+            return m * np.sqrt(np.maximum(b * b - dp2, 0.0) / (1.0 + m * m))
+        lo = np.sqrt(np.maximum(a * a - dp2, 0.0))  # 평평한 바닥 안에서는 계속 내려간다
+        hi = np.sqrt(np.maximum(r2 - dp2, 0.0))
+        for _ in range(CORNER_ITER):
+            u = 0.5 * (lo + hi)
+            d = np.sqrt(dp2 + u * u)
+            w = d - a
+            den = b * b - w * w
+            past = (den <= 0.0) | ((w > 0.0) & (w * u >= m * d * np.sqrt(np.maximum(den, 0.0))))
+            hi = np.where(past, u, hi)
+            lo = np.where(past, lo, u)
+        return 0.5 * (lo + hi)
+    flat, slope = (0.0, a) if kind == PROFILE_CONE else (a, b)
+    if slope <= m:
+        return np.full_like(dp2, np.inf)
+    return np.maximum(m * np.sqrt(dp2 / (slope * slope - m * m)), np.sqrt(np.maximum(flat * flat - dp2, 0.0)))
+
+
+def _stamp_sloped_numpy(stock, ax, ay, az, bx, by, bz, lut, radius, inv_step, params, color, zlo32):
+    """경사 선분(Z와 XY가 함께 변함)을 칸마다 정확히 훑는다(v2.9.4). nc_sim_numba._stamp_sloped와
+    같은 식 — 칸마다 z(t) + h(d(t))의 최솟값을 구한다. 깎인 칸이 있으면 True."""
+    res = stock.resolution
+    dx, dy, dz = bx - ax, by - ay, bz - az
+    len2 = dx * dx + dy * dy
+    length = float(np.sqrt(len2))
+    r2 = radius * radius + 1e-9
+    ix0 = max(int(np.floor((min(ax, bx) - radius - stock.x0) / res)), 0)
+    ix1 = min(int(np.ceil((max(ax, bx) + radius - stock.x0) / res)), stock.nx - 1)
+    iy0 = max(int(np.floor((min(ay, by) - radius - stock.y0) / res)), 0)
+    iy1 = min(int(np.ceil((max(ay, by) + radius - stock.y0) / res)), stock.ny - 1)
+    if ix0 > ix1 or iy0 > iy1:
+        return False
+    px = (stock._gx[ix0:ix1 + 1] - ax)[None, :]
+    py = (stock._gy[iy0:iy1 + 1] - ay)[:, None]
+    foot = (px * dx + py * dy) / len2
+    fx = px - foot * dx
+    fy = py - foot * dy
+    dp2 = fx * fx + fy * fy
+    half = np.sqrt(np.maximum(r2 - dp2, 0.0)) / length      # 공구 안에 드는 t 구간 = foot ± half
+    lo = np.maximum(foot - half, 0.0)
+    hi = np.minimum(foot + half, 1.0)
+    inside = (dp2 <= r2) & (lo <= hi)
+    if not inside.any():
+        return False
+    offset = _low_offset_numpy(params, abs(dz) / length, dp2, r2) / length
+    t = np.minimum(np.maximum(foot + offset if dz < 0.0 else foot - offset, lo), hi)
+    qx = px - t * dx
+    qy = py - t * dy
+    pos = np.sqrt(qx * qx + qy * qy) * inv_step
+    k = np.minimum(pos.astype(np.int64), lut.size - 2)
+    frac = pos - k
+    h = lut[k] * (1.0 - frac) + lut[k + 1] * frac
+    new = (az + dz * t + h).astype(np.float32)
+    np.maximum(new, zlo32, out=new)
+    sub = stock.heights[iy0:iy1 + 1, ix0:ix1 + 1]
     low = inside & (new < sub)
     np.copyto(sub, new, where=low)
     np.copyto(stock.color_ids[iy0:iy1 + 1, ix0:ix1 + 1], color, where=low)
@@ -459,6 +534,7 @@ class ZMapStock:
         color = np.asarray(color, dtype=np.int16)
         radii = np.array([0.0 if tool is None else tool.radius for tool in tools],
                          dtype=np.float64)
+        profiles = [None if tool is None else tool.profile_params() for tool in tools]
 
         numba_mod = None
         if use_numba is None:
@@ -473,6 +549,8 @@ class ZMapStock:
             parts = [entry[0] for entry in luts if entry is not None]
             lut_flat = np.concatenate(parts) if parts else np.zeros(2, dtype=np.float64)
             tool_idx32 = tool_idx.astype(np.int32)
+            lprof = np.array([(-1.0, 0.0, 0.0) if p is None else p[:3] for p in profiles],
+                             dtype=np.float64).reshape(-1, 3)
 
         for start in range(0, total, chunk):
             if cancel is not None and cancel():
@@ -483,10 +561,10 @@ class ZMapStock:
                 numba_mod.cut_chunk(
                     self.heights, self.color_ids, self.x0, self.y0, res, self.zlo, self.ztop,
                     P0[start:end], P1[start:end], tool_idx32[start:end], color[start:end],
-                    lut_flat, loff, radii, linv, hit,
+                    lut_flat, loff, radii, linv, lprof, hit,
                 )
             else:
-                self._cut_chunk_numpy(P0[start:end], P1[start:end], luts, radii,
+                self._cut_chunk_numpy(P0[start:end], P1[start:end], luts, radii, profiles,
                                       tool_idx[start:end], color[start:end], hit)
             for m in np.nonzero(hit & rapid[start:end])[0]:
                 g = start + int(m)
@@ -500,7 +578,7 @@ class ZMapStock:
                 progress(end, total)
         return True
 
-    def _cut_chunk_numpy(self, P0, P1, luts, radii, tool_idx, color, hit):
+    def _cut_chunk_numpy(self, P0, P1, luts, radii, profiles, tool_idx, color, hit):
         res = self.resolution
         ztop = self.ztop
         zlo32 = np.float32(self.zlo)
@@ -513,13 +591,16 @@ class ZMapStock:
             if min(az, bz) >= ztop:
                 continue  # 소재 윗면보다 위 — 깎을 것이 없다
             dx, dy, dz = bx - ax, by - ay, bz - az
-            if dx * dx + dy * dy < 1e-18:
-                n_sub = 1                     # 수직 이동 — 낮은 끝점 한 번이면 된다
-            else:
-                n_sub = min(max(1, int(np.ceil(abs(dz) / (res * SUB_Z)))), MAX_SUB)
+            sloped = dz != 0.0 and dx * dx + dy * dy >= 1e-18
             lut, inv_step = luts[t]
             radius = float(radii[t])
             c = color[m]
+            if sloped and profiles[t] is not None:
+                hit[m] = _stamp_sloped_numpy(self, ax, ay, az, bx, by, bz, lut, radius, inv_step,
+                                             profiles[t], c, zlo32)
+                continue
+            # 수평 이동, 수직 이동(낮은 끝점 한 번), 또는 형상을 모르는 공구의 경사 이동(조각)
+            n_sub = min(max(1, int(np.ceil(abs(dz) / (res * SUB_Z)))), MAX_SUB) if sloped else 1
             any_low = False
             for k in range(n_sub):
                 ta = k / n_sub

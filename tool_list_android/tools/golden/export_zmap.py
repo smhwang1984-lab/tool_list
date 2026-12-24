@@ -21,7 +21,7 @@ MAX_LINES = 700
 RES = 0.5
 MARGIN = 2.0
 M3 = '3축 MCT (X Y Z)'
-FILES = ['zmap3_plain.nc', '5ax_A_To_C.nc', 'O3210_excerpt.nc', 'ncdata.nc', 'sub_pg_test.nc', 'O4811.nc', 'O4812.nc', 'O1699.nc']
+FILES = ['zmap3_plain.nc', 'zmap3_ramp.nc', '5ax_A_To_C.nc', 'O3210_excerpt.nc', 'ncdata.nc', 'sub_pg_test.nc', 'O4811.nc', 'O4812.nc', 'O1699.nc']
 TYPES = ['FLAT E/M', 'BALL E/M', 'FILLET E/M', 'DRILL', 'CHAMFER MILL']
 
 

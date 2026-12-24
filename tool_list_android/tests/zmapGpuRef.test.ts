@@ -1,6 +1,6 @@
 // G1: GPU 절삭 셰이더의 CPU 기준 구현(zmapGpuRef.ts) 시험 — 원본 tests/test_nc_sim_gpu_ref.py 와 같은 약속.
 // 셰이더 상수가 기준 구현과 같고, 연속 선분 훑기가 촘촘한 표본 탐색과 같고, 수평·수직 이동은 지금 CPU 엔진
-// (zmap.ts ZMapStock)과 칸마다 1e-3mm 안에서 같다. 경사 이동은 CPU가 조각 크기(격자 간격 x SUB_Z)만큼 더 깊게 깎는다.
+// (zmap.ts ZMapStock)과 칸마다 1e-3mm 안에서 같다. 경사 이동도 원본 v2.9.4부터 같다(공구 가장자리 칸은 반경 표 보간 오차).
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -189,22 +189,37 @@ describe('지금 CPU 엔진과 비교', () => {
     }
   });
 
-  it('경사 이동은 CPU 조각 크기(격자 간격 x SUB_Z)만큼 같거나 더 깊게 깎는 차이뿐이다', () => {
-    const limit = RES * SUB_Z + TOL;
+  it('경사 이동도 기준 구현과 같다(오르막·내리막)', () => {
     for (const kind of KINDS) {
       for (const [name, path] of Object.entries(RAMP)) {
-        const { gpu, diff, cut } = cutBoth(kind, path);
-        const [iLo, iHi] = range(diff, (i) => cut[i] === 1 && gpu.edgeMask[i] === 0);
-        expect(iLo, `${kind} ${name} 안쪽`).toBeGreaterThanOrEqual(-TOL);
-        expect(iHi, `${kind} ${name} 안쪽`).toBeLessThanOrEqual(limit);
-        const [eLo, eHi, eN] = range(diff, (i) => cut[i] === 1 && gpu.edgeMask[i] === 1);
-        if (eN > 0) {
-          // 공구 가장자리 칸: CPU 반경 표(LUT) 보간 오차가 더해진다(볼·코너 R 끝은 기울기가 커서 수 마이크로미터~)
-          expect(eLo, `${kind} ${name} 가장자리`).toBeGreaterThanOrEqual(-0.02);
-          expect(eHi, `${kind} ${name} 가장자리`).toBeLessThanOrEqual(limit);
+        for (const p of [path, path.map(([a, b]) => [b, a]) as unknown as Path]) {
+          const { gpu, diff, cut } = cutBoth(kind, p);
+          const [iLo, iHi, iN] = range(diff, (i) => cut[i] === 1 && gpu.edgeMask[i] === 0);
+          expect(iN, `${kind} ${name}`).toBeGreaterThan(300);
+          expect(Math.max(-iLo, iHi), `${kind} ${name} 안쪽`).toBeLessThanOrEqual(TOL);
+          const [eLo, eHi, eN] = range(diff, (i) => cut[i] === 1 && gpu.edgeMask[i] === 1);
+          // 공구 가장자리 칸: CPU 반경 표(LUT) 보간이 볼 끝에서 최대 0.025mm 높게(덜 깎게) 나온다. 더 깊게 깎는 쪽 오차는 없어야 한다.
+          if (eN > 0) {
+            expect(eLo, `${kind} ${name} 가장자리`).toBeGreaterThanOrEqual(-0.03);
+            expect(eHi, `${kind} ${name} 가장자리`).toBeLessThanOrEqual(TOL);
+          }
         }
       }
     }
+  });
+
+  it('형상 매개변수를 모르는 공구의 경사 이동은 조각(격자 간격 x SUB_Z)만큼 더 깊게 깎는 예전 방식이다', () => {
+    const seg = segments([[[-12, 0, -1], [12, 0, -3]]]);
+    const [known, custom] = [makeTool('ball'), new ToolShape(3, (r) => 3 - Math.sqrt(Math.max(9 - r * r, 0)), 20)].map((tool) => {
+      const stock = new ZMapStock(BOUNDS, RES);
+      stock.cutRange(seg, [tool], 0, 1);
+      return stock.heights;
+    });
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < known!.length; i++) { const d = known![i]! - custom![i]!; lo = Math.min(lo, d); hi = Math.max(hi, d); }
+    expect(lo).toBeGreaterThanOrEqual(-TOL);
+    expect(hi).toBeGreaterThan(TOL);
+    expect(hi).toBeLessThanOrEqual(RES * SUB_Z + TOL);
   });
 
   it('평바닥이 경사를 훑을 때 가장자리가 아닌 칸은 CPU도 정확하다', () => {

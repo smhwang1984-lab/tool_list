@@ -1,8 +1,8 @@
 """nc_sim_gpu_ref.py(GPU 절삭 셰이더의 CPU 기준 구현) 시험 — v2.8.0 G1. Qt 비의존.
 
 기준: 셰이더 상수가 기준 구현과 같고, 연속 선분 훑기가 촘촘한 표본 탐색과 같고,
-수평·수직 이동은 지금 CPU 엔진(nc_sim.ZMapStock)과 칸마다 1e-3mm 안에서 같다.
-경사 이동은 CPU 엔진이 조각 크기(격자 간격 x SUB_Z)만큼 더 깊게 깎는 것이 알려진 차이다."""
+수평·수직·경사 이동 모두 CPU 엔진(nc_sim.ZMapStock)과 칸마다 1e-3mm 안에서 같다(경사는 v2.9.4부터,
+공구 가장자리 칸은 반경 표 보간 오차만큼 넉넉히 본다)."""
 import os
 import re
 import sys
@@ -46,14 +46,14 @@ RAMP_PATHS = {
 }
 
 
-def cut_both(kind, segments):
+def cut_both(kind, segments, use_numba=False):
     tool = make_tool(kind)
     p0 = np.array([s[0] for s in segments], dtype=np.float64)
     p1 = np.array([s[1] for s in segments], dtype=np.float64)
     n = len(segments)
     args = ([tool], np.zeros(n, dtype=int), np.zeros(n, dtype=bool), np.zeros(n, dtype=int))
     cpu = sim.ZMapStock(BOUNDS, RES)
-    cpu.cut_batch(p0, p1, *args, use_numba=False)
+    cpu.cut_batch(p0, p1, *args, use_numba=use_numba)
     gpu = ref.ZMapGpuRef(BOUNDS, RES)
     gpu.cut_batch(p0, p1, *args)
     diff = gpu.heights.astype(np.float64) - cpu.heights.astype(np.float64)
@@ -165,22 +165,38 @@ class AgainstCpuEngineTests(unittest.TestCase):
             cpu, gpu, _, _ = cut_both(kind, LEVEL_PATHS['zigzag'])
             np.testing.assert_array_equal(cpu.color_ids < 0, gpu.color_ids < 0, err_msg=kind)
 
-    def test_sloped_moves_differ_only_by_cpu_piece_overcut(self):
-        """경사 이동: 기준 구현이 정확하고, CPU는 조각(격자 간격 x SUB_Z)만큼 같거나 더 깊게 깎는다."""
-        limit = RES * sim.SUB_Z + TOL
-        for kind in TOOL_KINDS:
-            for name, segments in RAMP_PATHS.items():
-                _, gpu, diff, cut = cut_both(kind, segments)
-                inner = cut & ~gpu.edge_mask
-                edge = cut & gpu.edge_mask
-                # 안쪽 칸: CPU가 기준보다 높지 않고(1e-3), 더 깊은 정도는 조각 크기(격자 간격 x SUB_Z) 이하
-                self.assertGreaterEqual(float(diff[inner].min()), -TOL, (kind, name))
-                self.assertLessEqual(float(diff[inner].max()), limit, (kind, name))
-                # 공구 가장자리 칸: CPU의 반경 표(LUT) 보간 오차가 더해진다(볼·코너 R 끝은 가장자리 기울기가 커서
-                # 수 마이크로미터~). 위쪽 한계는 같고 아래쪽만 넉넉히 둔다.
-                if edge.any():
-                    self.assertGreaterEqual(float(diff[edge].min()), -0.02, (kind, name))
-                    self.assertLessEqual(float(diff[edge].max()), limit, (kind, name))
+    def test_sloped_moves_match_cpu_engine(self):
+        """경사 이동도 기준 구현과 같다(v2.9.4) — numpy·numba 두 경로, 오르막·내리막 모두."""
+        for use_numba in ((False, True) if sim.numba_available() else (False,)):
+            for kind in TOOL_KINDS:
+                for name, segments in RAMP_PATHS.items():
+                    for direction in (segments, [(b, a) for a, b in segments]):
+                        _, gpu, diff, cut = cut_both(kind, direction, use_numba)
+                        where = (kind, name, use_numba)
+                        inner = cut & ~gpu.edge_mask
+                        self.assertGreater(int(inner.sum()), 300, where)
+                        self.assertLessEqual(float(np.abs(diff[inner]).max()), TOL, where)
+                        # 공구 가장자리 칸: CPU 반경 표(LUT) 보간이 볼 끝에서 최대 0.025mm 높게(덜 깎게) 나온다.
+                        # 표를 16배 촘촘히 하면 0.003mm로 준다(실측). 더 깊게 깎는 쪽 오차는 없어야 한다.
+                        edge = cut & gpu.edge_mask
+                        if edge.any():
+                            self.assertGreaterEqual(float(diff[edge].min()), -0.03, where)
+                            self.assertLessEqual(float(diff[edge].max()), TOL, where)
+
+    def test_tool_without_params_keeps_piecewise_cut(self):
+        """형상 매개변수를 모르는 공구의 경사 이동은 조각(격자 간격 x SUB_Z)만큼 더 깊게 깎는 예전 방식이다."""
+        known = make_tool('ball')
+        custom = sim.ToolShape(3.0, lambda r: 3.0 - np.sqrt(np.maximum(9.0 - r * r, 0.0)), 20.0)
+        for use_numba in ((False, True) if sim.numba_available() else (False,)):
+            stocks = []
+            for tool in (known, custom):
+                stock = sim.ZMapStock(BOUNDS, RES)
+                stock.cut_batch([[-12, 0, -1]], [[12, 0, -3]], [tool], [0], [False], [0], use_numba=use_numba)
+                stocks.append(stock.heights.astype(np.float64))
+            diff = stocks[0] - stocks[1]
+            self.assertGreaterEqual(float(diff.min()), -TOL)
+            self.assertGreater(float(diff.max()), TOL)
+            self.assertLessEqual(float(diff.max()), RES * sim.SUB_Z + TOL)
 
     def test_flat_tool_interior_is_exact_even_on_ramps(self):
         # 평바닥이 경사를 훑을 때 바깥 가장자리가 아닌 칸은 CPU도 정확하다(최솟값이 선분 끝점).

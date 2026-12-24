@@ -8,7 +8,7 @@
 // h는 d에 대해 볼록·증가, d(t)는 볼록 → f가 볼록이라 황금분할 탐색이 정확하다. 구간 양 끝은 따로 정확히 잰다.
 //
 // 지금 CPU 엔진(zmap.ts ZMapStock)과의 차이는 원본 nc_sim_gpu_ref.py 머리말과 같다:
-// 경사 이동은 CPU가 조각 크기(격자 간격 x SUB_Z)만큼 더 깊게 깎고, 공구 가장자리 칸은 반경 표(LUT) 보간 오차가 있다.
+// 경사 이동은 원본 v2.9.4부터 CPU도 칸마다 최저점을 구해 같고, 공구 가장자리 칸은 반경 표(LUT) 보간 오차가 있다
 import { ZMapStock, type SimSegments } from './zmap';
 import type { ProfileParams, ToolShape } from './toolShape';
 import type { Bounds } from './stock';
