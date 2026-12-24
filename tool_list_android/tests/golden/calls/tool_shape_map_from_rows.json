@@ -344,7 +344,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 200.0
+     "SO": 200.0,
+     "HOLDER": "BT50 FMH-60"
     },
     "T1": {
      "type": "FACE MILL",
@@ -353,7 +354,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 200.0
+     "SO": 200.0,
+     "HOLDER": "BT50 FMH-60"
     },
     "1": {
      "type": "FACE MILL",
@@ -362,7 +364,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 200.0
+     "SO": 200.0,
+     "HOLDER": "BT50 FMH-60"
     },
     "T03": {
      "type": "",
@@ -371,7 +374,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 80.0
+     "SO": 80.0,
+     "HOLDER": "BT50 SLN16-90"
     },
     "T3": {
      "type": "",
@@ -380,7 +384,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 80.0
+     "SO": 80.0,
+     "HOLDER": "BT50 SLN16-90"
     },
     "3": {
      "type": "",
@@ -389,7 +394,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 80.0
+     "SO": 80.0,
+     "HOLDER": "BT50 SLN16-90"
     },
     "T04": {
      "type": "REAMER",
@@ -398,7 +404,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 70.0
+     "SO": 70.0,
+     "HOLDER": "BT50 SLN06-90"
     },
     "T4": {
      "type": "REAMER",
@@ -407,7 +414,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 70.0
+     "SO": 70.0,
+     "HOLDER": "BT50 SLN06-90"
     },
     "4": {
      "type": "REAMER",
@@ -416,7 +424,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 70.0
+     "SO": 70.0,
+     "HOLDER": "BT50 SLN06-90"
     },
     "T11": {
      "type": "DRILL",
@@ -425,7 +434,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 140.0
+     "SO": 140.0,
+     "HOLDER": "BT50 DMG32-105"
     },
     "11": {
      "type": "DRILL",
@@ -434,7 +444,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 140.0
+     "SO": 140.0,
+     "HOLDER": "BT50 DMG32-105"
     },
     "T12": {
      "type": "DRILL",
@@ -443,7 +454,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 120.0
+     "SO": 120.0,
+     "HOLDER": "BT50 DMG32-105"
     },
     "12": {
      "type": "DRILL",
@@ -452,7 +464,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 120.0
+     "SO": 120.0,
+     "HOLDER": "BT50 DMG32-105"
     },
     "T16": {
      "type": "DRILL",
@@ -461,7 +474,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 30.0
+     "SO": 30.0,
+     "HOLDER": "BT50 NPU-90"
     },
     "16": {
      "type": "DRILL",
@@ -470,7 +484,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": 30.0
+     "SO": 30.0,
+     "HOLDER": "BT50 NPU-90"
     }
    }
   },
@@ -537,7 +552,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": null
+     "SO": null,
+     "HOLDER": ""
     },
     "T1": {
      "type": "",
@@ -546,7 +562,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": null
+     "SO": null,
+     "HOLDER": ""
     },
     "1": {
      "type": "",
@@ -555,7 +572,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": null
+     "SO": null,
+     "HOLDER": ""
     },
     "T02": {
      "type": "",
@@ -564,7 +582,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": null
+     "SO": null,
+     "HOLDER": ""
     },
     "T2": {
      "type": "",
@@ -573,7 +592,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": null
+     "SO": null,
+     "HOLDER": ""
     },
     "2": {
      "type": "",
@@ -582,7 +602,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": null
+     "SO": null,
+     "HOLDER": ""
     }
    }
   },
@@ -624,7 +645,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": null
+     "SO": null,
+     "HOLDER": ""
     },
     "T1": {
      "type": "",
@@ -633,7 +655,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": null
+     "SO": null,
+     "HOLDER": ""
     },
     "1": {
      "type": "",
@@ -642,7 +665,8 @@
      "R": null,
      "SIG": null,
      "PL": null,
-     "SO": null
+     "SO": null,
+     "HOLDER": ""
     }
    }
   },

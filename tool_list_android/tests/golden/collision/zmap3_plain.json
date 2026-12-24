@@ -1,0 +1,173 @@
+{
+ "file": "zmap3_plain.nc",
+ "bounds": {
+  "X": [
+   -47.812980981365335,
+   37.0
+  ],
+  "Y": [
+   -27.0,
+   42.963753417528785
+  ],
+  "Z": [
+   -10.0,
+   12.0
+  ]
+ },
+ "resolution": 0.5,
+ "store": {
+  "version": 1,
+  "chuck": {
+   "SK16": {
+    "stages": [
+     [
+      40,
+      35
+     ],
+     [
+      44,
+      null
+     ]
+    ]
+   },
+   "SK10": {
+    "stages": [
+     [
+      27.5,
+      20
+     ],
+     [
+      30,
+      15
+     ],
+     [
+      46,
+      null
+     ]
+    ]
+   }
+  },
+  "holder": {
+   "BT40-FMC22-90": {
+    "stages": [
+     [
+      48,
+      null
+     ]
+    ]
+   }
+  },
+  "flange": {}
+ },
+ "options": {
+  "holder": true,
+  "rapid": true,
+  "vise": true,
+  "stop": true,
+  "clearance": 0.5,
+  "vise_axis": "Y",
+  "vise_grip": 6.0,
+  "vise_width": 60.0,
+  "vise_thick": 25.0
+ },
+ "tool_nos": [
+  "T01",
+  "T02",
+  "T03"
+ ],
+ "holders": [
+  [
+   [
+    13.75,
+    9.0,
+    29.0
+   ],
+   [
+    15.0,
+    29.0,
+    44.0
+   ],
+   [
+    23.0,
+    44.0,
+    72.0
+   ],
+   [
+    31.5,
+    72.0,
+    99.0
+   ]
+  ],
+  [
+   [
+    24.0,
+    10.0,
+    73.0
+   ],
+   [
+    31.5,
+    73.0,
+    100.0
+   ]
+  ],
+  null
+ ],
+ "segments": 95,
+ "groups": [
+  {
+   "kind": "holder",
+   "slot": 0,
+   "seq": 9,
+   "line": 9,
+   "last_seq": 18,
+   "last_line": 18,
+   "hit": true,
+   "hit_seq": 9,
+   "depth": 6.0
+  },
+  {
+   "kind": "rapid",
+   "slot": 0,
+   "seq": 9,
+   "line": 9,
+   "last_seq": 9,
+   "last_line": 9,
+   "hit": true,
+   "hit_seq": 9,
+   "depth": 9.994998693466187
+  },
+  {
+   "kind": "rapid",
+   "slot": 1,
+   "seq": 29,
+   "line": 29,
+   "last_seq": 29,
+   "last_line": 29,
+   "hit": true,
+   "hit_seq": 29,
+   "depth": 10.0
+  },
+  {
+   "kind": "holder",
+   "slot": 1,
+   "seq": 29,
+   "line": 30,
+   "last_seq": 34,
+   "last_line": 34,
+   "hit": true,
+   "hit_seq": 30,
+   "depth": 6.0
+  },
+  {
+   "kind": "rapid",
+   "slot": 2,
+   "seq": 43,
+   "line": 43,
+   "last_seq": 46,
+   "last_line": 46,
+   "hit": true,
+   "hit_seq": 43,
+   "depth": 8.000000476837158
+  }
+ ]
+}
