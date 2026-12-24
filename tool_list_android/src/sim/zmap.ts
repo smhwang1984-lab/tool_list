@@ -7,30 +7,44 @@ export const SUB_Z = 0.25;
 export const MAX_SUB = 400;
 export const SIM_CHUNK_SEGMENTS = 2000;
 
-/** 코너 R 공구 최저점 이분법 횟수 — 원본 nc_sim.CORNER_ITER */
-const CORNER_ITER = 24;
+/** 코너 R 공구 최저점 뉴턴 반복 횟수 — 원본 nc_sim.CORNER_ITER */
+const CORNER_ITER = 3;
+
+/** 코너 R 공구의 최저점 u(내리막 쪽 거리). 닿는 구간은 [u0, u1] — 원본 nc_sim._corner_low_numpy 와 같은 식(오차 0.001mm 미만, 덜 깎는 쪽). */
+function cornerLow(a: number, b: number, m: number, dp2: number, u0: number, u1: number): number {
+  if (u1 <= 0) return u1;
+  let d2 = dp2 + u1 * u1;
+  let w = Math.sqrt(d2) - a;
+  if (w <= 0 || w * w * u1 * u1 < m * m * d2 * (b * b - w * w)) return u1; // 구간 끝까지 계속 내려간다(짧은 선분은 대부분 여기서 끝)
+  if (u0 > 0) {
+    d2 = dp2 + u0 * u0;
+    w = Math.sqrt(d2) - a;
+    if (w > 0 && w * w * u0 * u0 >= m * m * d2 * (b * b - w * w)) return u0; // 처음부터 올라간다
+  }
+  // s = (d - a) / b 에 대한 s²(1 + m² - dp²/d²) = m² 를 뉴턴법으로 푼다
+  const k = 1 + m * m;
+  const smin = Math.max((Math.sqrt(dp2) - a) / b, 0);
+  let s = Math.sqrt(Math.max(m / Math.sqrt(k), smin));
+  let d = a + b * s;
+  s = Math.sqrt(s * Math.min(Math.max(m / Math.sqrt(k - Math.min(dp2 / (d * d), 1)), smin), 1));
+  for (let i = 0; i < CORNER_ITER; i++) {
+    d = a + b * s;
+    const q = Math.min(dp2 / (d * d), 1);
+    s -= (s * s * (k - q) - m * m) / Math.max(2 * s * (k - q) + (2 * s * s * b * q) / d, 1e-12);
+    s = Math.min(Math.max(s, smin), 1);
+  }
+  d = a + b * s;
+  return Math.min(Math.max(Math.sqrt(Math.max(d * d - dp2, 0)), u0), u1);
+}
 
 /**
  * 경사 이동에서 칸의 최저점이 수선의 발에서 내리막 쪽으로 얼마나(mm) 떨어져 있나 — 원본 nc_sim._low_offset_numpy 와 같은 식.
  * m = |dz|/수평 길이, dp2 = 칸-직선 거리의 제곱.
  */
-function lowOffset(params: ProfileParams, m: number, dp2: number, r2: number): number {
+function lowOffset(params: ProfileParams, m: number, dp2: number): number {
   const [kind, a, b] = params;
   if (kind === PROFILE_FLAT) return Infinity; // 닿는 구간의 낮은 끝
-  if (kind === PROFILE_CORNER) {
-    if (a <= 1e-9) return m * Math.sqrt(Math.max(b * b - dp2, 0) / (1 + m * m)); // 볼
-    let lo = Math.sqrt(Math.max(a * a - dp2, 0)); // 평평한 바닥 안에서는 계속 내려간다
-    let hi = Math.sqrt(Math.max(r2 - dp2, 0));
-    for (let i = 0; i < CORNER_ITER; i++) {
-      const u = 0.5 * (lo + hi);
-      const d = Math.sqrt(dp2 + u * u);
-      const w = d - a;
-      const den = b * b - w * w;
-      if (den <= 0 || (w > 0 && w * u >= m * d * Math.sqrt(den))) hi = u;
-      else lo = u;
-    }
-    return 0.5 * (lo + hi);
-  }
+  if (kind === PROFILE_CORNER) return m * Math.sqrt(Math.max(b * b - dp2, 0) / (1 + m * m)); // 볼 (코너 R은 cornerLow)
   const flat = kind === PROFILE_CONE ? 0 : a;
   const slope = kind === PROFILE_CONE ? a : b;
   if (slope <= m) return Infinity;
@@ -121,6 +135,8 @@ export class ZMapStock {
       const py = this.y0 + iy * res - ay;
       const row = iy * nx;
       for (let ix = ix0; ix <= ix1; ix++) {
+        const idx = row + ix;
+        if (z >= this.heights[idx]!) continue; // 팁 높이보다 이미 낮은 칸 — 더 깎일 수 없다
         const px = this.x0 + ix * res - ax;
         let qx = px;
         let qy = py;
@@ -139,7 +155,6 @@ export class ZMapStock {
         const h = lut[k]! * (1 - frac) + lut[k + 1]! * frac;
         let nv = Math.fround(z + h);
         if (nv < zlo32) nv = zlo32;
-        const idx = row + ix;
         if (nv < this.heights[idx]!) {
           this.heights[idx] = nv;
           this.colorIds[idx] = color;
@@ -161,6 +176,10 @@ export class ZMapStock {
     const length = Math.sqrt(len2);
     const m = Math.abs(dz) / length;
     const down = dz < 0 ? 1 : -1;
+    const corner = params[0] === PROFILE_CORNER && params[1] > 1e-9;
+    const zmin = Math.min(az, bz);
+    // 코너 R: 무한히 긴 경사선이라도 수선의 발 높이보다 이만큼까지만 낮아진다(m*u - h(d)의 최댓값)
+    const reach = m * params[1] + params[2] * (Math.sqrt(1 + m * m) - 1) + 1e-6;
     const r2 = radius * radius + 1e-9;
     const ix0 = Math.max(Math.floor((Math.min(ax, bx) - radius - this.x0) / res), 0);
     const ix1 = Math.min(Math.ceil((Math.max(ax, bx) + radius - this.x0) / res), this.nx - 1);
@@ -172,8 +191,12 @@ export class ZMapStock {
       const py = this.y0 + iy * res - ay;
       const row = iy * this.nx;
       for (let ix = ix0; ix <= ix1; ix++) {
+        const idx = row + ix;
+        const old = this.heights[idx]!;
+        if (zmin >= old) continue; // 선분의 가장 낮은 팁보다 이미 낮은 칸
         const px = this.x0 + ix * res - ax;
         const foot = (px * dx + py * dy) / len2;
+        if (corner && az + dz * foot - reach >= old) continue; // 코너 R이 이 자리에서 낼 수 있는 가장 낮은 높이로도 안 깎인다
         const fx = px - foot * dx;
         const fy = py - foot * dy;
         const dp2 = fx * fx + fy * fy;
@@ -182,10 +205,12 @@ export class ZMapStock {
         const lo = Math.max(foot - half, 0);
         const hi = Math.min(foot + half, 1);
         if (lo > hi) continue;
-        const idx = row + ix;
         // 이 칸에서 나올 수 있는 가장 낮은 값(팁 높이)이 이미 깎인 높이 이상이면 볼 것이 없다
-        if (az + dz * (dz < 0 ? hi : lo) >= this.heights[idx]!) continue;
-        const t = Math.min(Math.max(foot + (down * lowOffset(params, m, dp2, r2)) / length, lo), hi);
+        if (az + dz * (dz < 0 ? hi : lo) >= old) continue;
+        const u = !corner ? lowOffset(params, m, dp2)
+          : dz < 0 ? cornerLow(params[1], params[2], m, dp2, (lo - foot) * length, (hi - foot) * length)
+            : cornerLow(params[1], params[2], m, dp2, (foot - hi) * length, (foot - lo) * length);
+        const t = Math.min(Math.max(foot + (down * u) / length, lo), hi);
         const qx = px - t * dx;
         const qy = py - t * dy;
         const pos = Math.sqrt(qx * qx + qy * qy) * invStep;

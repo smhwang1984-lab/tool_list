@@ -42,6 +42,8 @@ def _stamp(heights, color_ids, x0, y0, res, zlo32, ax, ay, bx, by, z,
     for yy in range(iy0, iy1 + 1):
         py = (y0 + yy * res) - ay
         for xx in range(ix0, ix1 + 1):
+            if z >= heights[yy, xx]:
+                continue                             # 팁 높이보다 이미 낮은 칸 — 더 깎일 수 없다
             px = (x0 + xx * res) - ax
             if len2 > 0.0:
                 t = (px * dx + py * dy) / len2
@@ -72,35 +74,51 @@ def _stamp(heights, color_ids, x0, y0, res, zlo32, ax, ay, bx, by, z,
     return lowered
 
 
-CORNER_ITER = 24      # 코너 R 공구 최저점 이분법 횟수 (nc_sim.CORNER_ITER와 같아야 함)
+CORNER_ITER = 3       # 코너 R 공구 최저점 뉴턴 반복 횟수 (nc_sim.CORNER_ITER와 같아야 함)
 
 
 @njit(cache=True, nogil=True)
-def _low_offset(kind, a, b, m, dp2, r2):
+def _low_offset(kind, a, b, m, dp2):
     """경사 이동에서 칸의 최저점이 수선의 발에서 내리막 쪽으로 얼마나(mm) 떨어져 있나.
     nc_sim._low_offset_numpy와 같은 식. m = |dz|/수평 길이, dp2 = 칸-직선 거리의 제곱."""
     if kind == 0:                                   # 평바닥: 닿는 구간의 낮은 끝
         return np.inf
-    if kind == 1:
-        if a <= 1e-9:                               # 볼
-            return m * math.sqrt(max(b * b - dp2, 0.0) / (1.0 + m * m))
-        lo = math.sqrt(max(a * a - dp2, 0.0))       # 평평한 바닥 안에서는 계속 내려간다
-        hi = math.sqrt(max(r2 - dp2, 0.0))
-        for _ in range(CORNER_ITER):
-            u = 0.5 * (lo + hi)
-            d = math.sqrt(dp2 + u * u)
-            w = d - a
-            den = b * b - w * w
-            if den <= 0.0 or (w > 0.0 and w * u >= m * d * math.sqrt(den)):
-                hi = u
-            else:
-                lo = u
-        return 0.5 * (lo + hi)
+    if kind == 1:                                   # 볼 (코너 R은 _corner_low)
+        return m * math.sqrt(max(b * b - dp2, 0.0) / (1.0 + m * m))
     flat = 0.0 if kind == 2 else a                  # 2 원뿔(a = 기울기) / 3 챔퍼(a = 평평한 반경, b = 기울기)
     slope = a if kind == 2 else b
     if slope <= m:
         return np.inf
     return max(m * math.sqrt(dp2 / (slope * slope - m * m)), math.sqrt(max(flat * flat - dp2, 0.0)))
+
+
+@njit(cache=True, nogil=True)
+def _corner_low(a, b, m, dp2, u0, u1):
+    """코너 R 공구의 최저점 u(내리막 쪽 거리). 닿는 구간은 [u0, u1]. nc_sim._corner_low_numpy와 같은 식."""
+    if u1 <= 0.0:
+        return u1
+    d2 = dp2 + u1 * u1
+    w = math.sqrt(d2) - a
+    if w <= 0.0 or w * w * u1 * u1 < m * m * d2 * (b * b - w * w):
+        return u1                                   # 구간 끝까지 계속 내려간다(짧은 선분은 대부분 여기서 끝)
+    if u0 > 0.0:
+        d2 = dp2 + u0 * u0
+        w = math.sqrt(d2) - a
+        if w > 0.0 and w * w * u0 * u0 >= m * m * d2 * (b * b - w * w):
+            return u0                               # 처음부터 올라간다
+    # s = (d - a) / b 에 대한 s²(1 + m² - dp²/d²) = m² 를 뉴턴법으로 푼다
+    k = 1.0 + m * m
+    smin = max((math.sqrt(dp2) - a) / b, 0.0)
+    s = math.sqrt(max(m / math.sqrt(k), smin))
+    d = a + b * s
+    s = math.sqrt(s * min(max(m / math.sqrt(k - min(dp2 / (d * d), 1.0)), smin), 1.0))
+    for _ in range(CORNER_ITER):
+        d = a + b * s
+        q = min(dp2 / (d * d), 1.0)
+        s -= (s * s * (k - q) - m * m) / max(2.0 * s * (k - q) + 2.0 * s * s * b * q / d, 1e-12)
+        s = min(max(s, smin), 1.0)
+    d = a + b * s
+    return min(max(math.sqrt(max(d * d - dp2, 0.0)), u0), u1)
 
 
 @njit(cache=True, nogil=True)
@@ -116,6 +134,10 @@ def _stamp_sloped(heights, color_ids, x0, y0, res, zlo32, ax, ay, az, bx, by, bz
     length = math.sqrt(len2)
     m = abs(dz) / length
     down = 1.0 if dz < 0.0 else -1.0
+    corner = kind == 1 and pa > 1e-9
+    zmin = min(az, bz)
+    # 코너 R: 무한히 긴 경사선이라도 수선의 발 높이보다 이만큼까지만 낮아진다(m*u - h(d)의 최댓값)
+    reach = m * pa + pb * (math.sqrt(1.0 + m * m) - 1.0) + 1e-6
     r2 = radius * radius + 1e-9
     last = np.int64(math.ceil(radius * inv_step - 1e-6))
     ix0 = max(np.int64(math.floor((min(ax, bx) - radius - x0) / res)), 0)
@@ -126,8 +148,13 @@ def _stamp_sloped(heights, color_ids, x0, y0, res, zlo32, ax, ay, az, bx, by, bz
     for yy in range(iy0, iy1 + 1):
         py = (y0 + yy * res) - ay
         for xx in range(ix0, ix1 + 1):
+            old = heights[yy, xx]
+            if zmin >= old:
+                continue                             # 선분의 가장 낮은 팁보다 이미 낮은 칸
             px = (x0 + xx * res) - ax
             foot = (px * dx + py * dy) / len2
+            if corner and az + dz * foot - reach >= old:
+                continue                             # 코너 R이 이 자리에서 낼 수 있는 가장 낮은 높이로도 안 깎인다
             fx = px - foot * dx
             fy = py - foot * dy
             dp2 = fx * fx + fy * fy
@@ -139,9 +166,16 @@ def _stamp_sloped(heights, color_ids, x0, y0, res, zlo32, ax, ay, az, bx, by, bz
             if lo > hi:
                 continue
             # 이 칸에서 나올 수 있는 가장 낮은 값(팁 높이)이 이미 깎인 높이 이상이면 볼 것이 없다
-            if az + dz * (hi if dz < 0.0 else lo) >= heights[yy, xx]:
+            if az + dz * (hi if dz < 0.0 else lo) >= old:
                 continue
-            t = foot + down * _low_offset(kind, pa, pb, m, dp2, r2) / length
+            if corner:
+                if dz < 0.0:
+                    u = _corner_low(pa, pb, m, dp2, (lo - foot) * length, (hi - foot) * length)
+                else:
+                    u = _corner_low(pa, pb, m, dp2, (foot - hi) * length, (foot - lo) * length)
+            else:
+                u = _low_offset(kind, pa, pb, m, dp2)
+            t = foot + down * u / length
             t = min(max(t, lo), hi)
             qx = px - t * dx
             qy = py - t * dy

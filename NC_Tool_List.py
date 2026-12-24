@@ -35,7 +35,7 @@ import sumpath_license
 import third_party_notices
 
 
-APP_VERSION = '2.9.4'
+APP_VERSION = '2.9.5'
 APP_NAME = 'Sum Path'
 APP_BUILD_DATE = '2026-12-24'
 APP_CREATOR = 'Hwang.seonmun'

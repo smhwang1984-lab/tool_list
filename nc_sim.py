@@ -375,10 +375,35 @@ def _stamp_numpy(stock, ax, ay, bx, by, z, lut, radius, inv_step, color, zlo32):
     return bool(low.any())
 
 
-CORNER_ITER = 24      # 코너 R 공구 최저점 이분법 횟수 (nc_sim_numba.CORNER_ITER와 같아야 함)
+CORNER_ITER = 3       # 코너 R 공구 최저점 뉴턴 반복 횟수 (nc_sim_numba.CORNER_ITER와 같아야 함)
 
 
-def _low_offset_numpy(params, m, dp2, r2):
+def _corner_low_numpy(a, b, m, dp2, u0, u1):
+    """코너 R 공구의 최저점 u(내리막 쪽 거리). 닿는 구간은 [u0, u1].
+
+    s = (d - a) / b 로 두면 기울기 0 조건이 s²(1 + m² - dp²/d²) = m² 가 된다. 이것을 뉴턴법 3회로 푼다
+    (v2.9.5, 이분법 24회 대신). 구한 u가 조금 틀려도 그 자리의 공구 높이를 쓰므로 덜 깎는 쪽으로만
+    어긋나고, 오차는 0.001mm보다 작다(반경 25mm까지 실측). 구간 끝이 답인 칸은 끝점 기울기로 먼저 가린다."""
+    def rising(u):
+        d2 = dp2 + u * u
+        w = np.sqrt(d2) - a
+        return (u > 0.0) & (w > 0.0) & (w * w * u * u >= m * m * d2 * (b * b - w * w))
+    k = 1.0 + m * m
+    smin = np.maximum((np.sqrt(dp2) - a) / b, 0.0)
+    s = np.sqrt(np.maximum(m / np.sqrt(k), smin))
+    d = a + b * s
+    s = np.sqrt(s * np.minimum(np.maximum(m / np.sqrt(k - np.minimum(dp2 / (d * d), 1.0)), smin), 1.0))
+    for _ in range(CORNER_ITER):
+        d = a + b * s
+        q = np.minimum(dp2 / (d * d), 1.0)
+        s = s - (s * s * (k - q) - m * m) / np.maximum(2.0 * s * (k - q) + 2.0 * s * s * b * q / d, 1e-12)
+        s = np.minimum(np.maximum(s, smin), 1.0)
+    d = a + b * s
+    u = np.minimum(np.maximum(np.sqrt(np.maximum(d * d - dp2, 0.0)), u0), u1)
+    return np.where(~rising(u1), u1, np.where(rising(u0), u0, u))
+
+
+def _low_offset_numpy(params, m, dp2):
     """경사 이동에서 칸의 최저점이 수선의 발에서 내리막 쪽으로 얼마나(mm) 떨어져 있나.
 
     내리막 쪽 거리 u에서 높이는 -m*u + h(sqrt(dp2 + u²)) + 상수이고 h가 볼록이라, 기울기가 0이 되는
@@ -386,20 +411,8 @@ def _low_offset_numpy(params, m, dp2, r2):
     kind, a, b = int(params[0]), params[1], params[2]
     if kind == PROFILE_FLAT:                        # 닿는 구간의 낮은 끝
         return np.full_like(dp2, np.inf)
-    if kind == PROFILE_CORNER:
-        if a <= 1e-9:                               # 볼
-            return m * np.sqrt(np.maximum(b * b - dp2, 0.0) / (1.0 + m * m))
-        lo = np.sqrt(np.maximum(a * a - dp2, 0.0))  # 평평한 바닥 안에서는 계속 내려간다
-        hi = np.sqrt(np.maximum(r2 - dp2, 0.0))
-        for _ in range(CORNER_ITER):
-            u = 0.5 * (lo + hi)
-            d = np.sqrt(dp2 + u * u)
-            w = d - a
-            den = b * b - w * w
-            past = (den <= 0.0) | ((w > 0.0) & (w * u >= m * d * np.sqrt(np.maximum(den, 0.0))))
-            hi = np.where(past, u, hi)
-            lo = np.where(past, lo, u)
-        return 0.5 * (lo + hi)
+    if kind == PROFILE_CORNER:                      # 볼 (코너 R은 _corner_low_numpy)
+        return m * np.sqrt(np.maximum(b * b - dp2, 0.0) / (1.0 + m * m))
     flat, slope = (0.0, a) if kind == PROFILE_CONE else (a, b)
     if slope <= m:
         return np.full_like(dp2, np.inf)
@@ -432,7 +445,12 @@ def _stamp_sloped_numpy(stock, ax, ay, az, bx, by, bz, lut, radius, inv_step, pa
     inside = (dp2 <= r2) & (lo <= hi)
     if not inside.any():
         return False
-    offset = _low_offset_numpy(params, abs(dz) / length, dp2, r2) / length
+    m = abs(dz) / length
+    if int(params[0]) == PROFILE_CORNER and params[1] > 1e-9:
+        u0, u1 = (lo - foot, hi - foot) if dz < 0.0 else (foot - hi, foot - lo)
+        offset = _corner_low_numpy(params[1], params[2], m, dp2, u0 * length, u1 * length) / length
+    else:
+        offset = _low_offset_numpy(params, m, dp2) / length
     t = np.minimum(np.maximum(foot + offset if dz < 0.0 else foot - offset, lo), hi)
     qx = px - t * dx
     qy = py - t * dy

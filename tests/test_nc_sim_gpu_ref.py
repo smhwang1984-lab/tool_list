@@ -183,6 +183,24 @@ class AgainstCpuEngineTests(unittest.TestCase):
                             self.assertGreaterEqual(float(diff[edge].min()), -0.03, where)
                             self.assertLessEqual(float(diff[edge].max()), TOL, where)
 
+    def test_corner_radius_solver_is_within_a_micron(self):
+        """코너 R의 빠른 계산(뉴턴 3회, v2.9.5)이 촘촘한 표본의 최솟값과 0.001mm 안에서 같다 — 완만한 경사부터 급경사까지."""
+        rng = np.random.default_rng(11)
+        for flat_r, corner_r in ((4.0, 1.0), (2.0, 3.0), (20.0, 5.0), (3.8, 0.2), (0.1, 4.9)):
+            radius = flat_r + corner_r
+            params = (sim.PROFILE_CORNER, flat_r, corner_r, 0.0)
+            for m in (0.001, 0.02, 0.1, 0.5, 1.0, 3.0, 20.0):
+                dp = rng.uniform(0.0, radius * 0.9999, 60)
+                half = np.sqrt(radius ** 2 - dp ** 2)
+                u0 = np.where(rng.random(60) < 0.5, -half, rng.uniform(-1.0, 1.0, 60) * half)
+                u1 = np.where(rng.random(60) < 0.5, half, u0 + rng.uniform(0.0, 1.0, 60) * (half - u0))
+                u = sim._corner_low_numpy(flat_r, corner_r, m, dp ** 2, u0, u1)
+                self.assertTrue(np.all((u >= u0 - 1e-12) & (u <= u1 + 1e-12)))
+                got = -m * u + ref.profile_h(np.sqrt(dp ** 2 + u * u), params)
+                us = u0 + (u1 - u0) * np.linspace(0.0, 1.0, 20001)[:, None]
+                best = (-m * us + ref.profile_h(np.sqrt(dp ** 2 + us * us), params)).min(axis=0)
+                self.assertLessEqual(float((got - best).max()), 1e-3, (flat_r, corner_r, m))
+
     def test_tool_without_params_keeps_piecewise_cut(self):
         """형상 매개변수를 모르는 공구의 경사 이동은 조각(격자 간격 x SUB_Z)만큼 더 깊게 깎는 예전 방식이다."""
         known = make_tool('ball')
