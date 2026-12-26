@@ -13,7 +13,7 @@ import { SIM_CHUNK_SEGMENTS, ZMapStock } from './zmap';
 import { GPU_AUTO_CELLS, maxQualityCells, resolutionForCells } from './gpuCells';
 import { ZOOM_MIN_RESOLUTION } from './zoomRegion';
 import { buildLatheMesh, LatheStock, latheAutoResolution, type LatheBounds, type SectionMode } from './latheStock';
-import { buildTurnMillMesh, TurnMillStock, turnmillVoxelResolution } from './turnMillStock';
+import { buildTurnMillMesh, TURNMILL_PREVIEW_VOXELS, TURNMILL_TARGET_VOXELS, TurnMillStock, turnmillVoxelResolution } from './turnMillStock';
 import { buildLatheProgram, type LatheProgram } from './latheSegments';
 import type { LatheTool } from './latheTool';
 import { LatheMeshStock } from './latheMeshStock';
@@ -21,6 +21,8 @@ import { loadMeshModule, meshLoadError, meshModule, MeshStock } from './meshStoc
 
 const SNAPSHOT_MEMORY_BYTES = 200 * 1024 * 1024;
 const LIVE_MESH_INTERVAL_MS = 120;
+const LATHE_MESH_SLICE_MS = 600;
+const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** 프로그램을 엔진 안에서 다시 만들기 위한 입력 (구조적 복제가 되는 값만) */
 export type SimSource =
@@ -53,11 +55,13 @@ export interface EngineStatus {
   meshError: string;
   /** 마지막으로 목표까지 다 깎은 target 요청 번호 (재생이 계산을 기다리게 하는 용도) */
   ack: number;
+  /** 마지막으로 보낸 메쉬가 지금까지 깎은 모양 그대로인가 */
+  fresh: boolean;
 }
 
 export type InMsg =
   | { t: 'program'; source: SimSource | null }
-  | { t: 'stock'; bounds: Bounds | LatheBounds | null; resolution: number | null; enabled: boolean; gpu?: { cells: number | null; zoom?: boolean; max?: boolean } | null; mesh?: boolean }
+  | { t: 'stock'; bounds: Bounds | LatheBounds | null; resolution: number | null; enabled: boolean; gpu?: { cells: number | null; zoom?: boolean; max?: boolean } | null; mesh?: boolean; preview?: boolean }
   | { t: 'enabled'; on: boolean }
   | { t: 'live'; on: boolean }
   | { t: 'section'; m: SectionMode }
@@ -99,13 +103,22 @@ export class SimEngine {
   private snapBytes = 0;
   private targetId = 0;
   private ackId = 0;
+  /** 선반 솔리드가 한 번에 깎는 선분 수 — 기기 속도에 맞춰 한 번이 LATHE_MESH_SLICE_MS 안팎이 되게 바꾼다 */
+  private meshChunk = 8;
+  private stockReq = 0;
+  private preview = false;
+  private meshTimer: ReturnType<typeof setTimeout> | undefined;
+  private meshCost = 0;
+  private lastStatus = 0;
+  /** 초고정밀 라이브러리를 불러오는 중 — 아직 깎지 않았으므로 목표에 닿았다고 알리지 않는다 */
+  private loading = false;
 
   constructor(private readonly post: Post, private readonly gpuFactory: GpuStockFactory | null = null) {}
 
   handle(m: InMsg): void {
     switch (m.t) {
       case 'program': this.setProgram(m.source); break;
-      case 'stock': this.setStock(m.bounds, m.resolution, m.enabled, m.gpu ?? null, !!m.mesh); break;
+      case 'stock': this.preview = !!m.preview; this.setStock(m.bounds, m.resolution, m.enabled, m.gpu ?? null, !!m.mesh); break;
       case 'enabled': this.setEnabled(m.on); break;
       case 'live': this.live = m.on; break;
       case 'section':
@@ -131,7 +144,7 @@ export class SimEngine {
     if (program?.engine === 'lathe3d') {
       const lb = bounds as LatheBounds;
       if ('X' in lb) return null;
-      return new TurnMillStock(lb, res === null ? latheAutoResolution(lb) : res, turnmillVoxelResolution(lb));
+      return new TurnMillStock(lb, res === null ? latheAutoResolution(lb) : res, turnmillVoxelResolution(lb, this.preview ? TURNMILL_PREVIEW_VOXELS : TURNMILL_TARGET_VOXELS));
     }
     if (program?.engine === 'lathe') {
       const lb = bounds as LatheBounds;
@@ -168,7 +181,7 @@ export class SimEngine {
     return {
       hasStock: !!s, busy: this.running, cells: s?.cellCount() ?? 0, nx: s?.nx ?? 0, ny: s?.ny ?? 0,
       nz: s instanceof VoxelStock || s instanceof TurnMillStock ? s.nz : 1, resolution: s?.resolution ?? 0, cutSegments: this.cutIdx,
-      ack: this.ackId, gpu: isGpuStock(s), gpuFallback: this.gpuFallback,
+      ack: this.ackId, fresh: !this.dirty && this.hasMesh, gpu: isGpuStock(s), gpuFallback: this.gpuFallback,
       mesh: SimEngine.isSolid(s), meshTris: SimEngine.isSolid(s) ? s.triangleCount() : 0, meshError: this.meshError,
       rapidLines: s ? [...new Set(s.rapidWarnings.flatMap((w) => (w.src !== null ? [w.src] : [])))].sort((a, b) => a - b) : [],
     };
@@ -176,7 +189,24 @@ export class SimEngine {
 
   private postStatus(): void { this.post({ t: 'status', status: this.status() }); }
 
+  /** 솔리드 계산 실패(메모리 부족 등) — 이유를 알리고 기본 엔진으로 처음부터 다시 한다 */
+  private leaveSolid(e: unknown): void {
+    this.meshRequest = false;
+    this.fallBackToCpu('');
+    this.meshError = `초고정밀 계산에 실패해 기본 엔진으로 계산합니다: ${errorText(e)}`;
+  }
+
   private refreshMesh(): void {
+    try { this.buildAndPost(); }
+    catch (e) {
+      if (SimEngine.isSolid(this.stock)) { this.leaveSolid(e); if (!this.running) void this.pump(); return; }
+      this.dirty = false;
+      this.meshError = `가공 형상 표시 오류: ${errorText(e)}`;
+      this.postStatus();
+    }
+  }
+
+  private buildAndPost(): void {
     const stock = this.stock;
     if (!stock || !this.enabled) { this.hasMesh = false; this.post({ t: 'mesh', mesh: null, status: this.status() }); return; }
     const colorOf = (id: number): readonly [number, number, number] => toolColorForIndex(id);
@@ -187,7 +217,7 @@ export class SimEngine {
       this.post({ t: 'mesh', mesh: null, gpu: stock, status: this.status() });
       return;
     }
-    const live = this.live;
+    const live = this.live, t0 = performance.now();
     let m: MeshData;
     if (stock instanceof LatheMeshStock) m = stock.buildMesh(colorOf, this.section);
     else if (stock instanceof MeshStock) m = stock.buildMesh(colorOf);
@@ -200,6 +230,7 @@ export class SimEngine {
     } else m = buildSimMesh(stock, colorOf, SIM_DISPLAY_GRID_MAX_SAFE, true);
     this.hasMesh = true;
     this.lastMesh = performance.now();
+    this.meshCost = this.lastMesh - t0;
     this.dirty = false;
     this.post({ t: 'mesh', mesh: m, status: this.status() }, [m.positions.buffer, m.colors.buffer, m.indices.buffer, m.edges.buffer] as Transferable[]);
   }
@@ -241,22 +272,35 @@ export class SimEngine {
     this.program = !source ? null : source.kind === 'lathe' ? buildLatheProgram(source.res, source.geometry) : buildSimProgram(source.res, source.shapes);
     if (this.stockBounds && !this.stockMatches()) { this.disposeStock(); this.stock = this.makeStock(); this.enabled = this.enabled && !!this.stock; }
     if (this.stock) this.resetState();
-    if (this.enabled) void this.pump();
+    if (this.enabled) { this.ackId = 0; void this.pump(); }
     else this.postStatus();
   }
 
   private setStock(bounds: Bounds | LatheBounds | null, resolution: number | null, on: boolean, gpu: { cells: number | null; zoom?: boolean; max?: boolean } | null, mesh = false): void {
     if (mesh && !meshModule() && bounds) {
       // 초고정밀 엔진 라이브러리(WebAssembly)를 처음 쓸 때 불러온 뒤 다시 정한다. 못 불러오면 기본 엔진으로.
+      // 기다리는 동안 예전 소재를 깎아 보내지 않게 비워 두고, 그 사이 다른 소재 요청이 오면 이 요청은 버린다.
+      const req = ++this.stockReq;
       this.meshError = '';
+      this.disposeStock();
+      this.stock = null; this.stockBounds = null; this.enabled = false; this.resetState();
+      this.loading = true;
       loadMeshModule().then(
-        () => this.setStock(bounds, resolution, on, gpu, true),
-        () => { this.meshError = `초고정밀 엔진을 불러오지 못했습니다: ${meshLoadError()}`; this.setStock(bounds, resolution, on, gpu, false); },
+        () => { if (req === this.stockReq) this.setStock(bounds, resolution, on, gpu, true); },
+        () => {
+          if (req !== this.stockReq) return;
+          this.setStock(bounds, resolution, on, gpu, false);
+          this.meshError = `초고정밀 엔진을 불러오지 못했습니다: ${meshLoadError()}`;
+          this.postStatus();
+        },
       );
       return;
     }
+    this.stockReq++;
+    this.loading = false;
+    this.ackId = 0;                 // 새 소재는 아직 목표까지 깎지 않았다
     this.meshRequest = mesh;
-    if (mesh) this.meshError = '';
+    this.meshError = '';
     this.stockBounds = bounds;
     this.stockResolution = resolution;
     this.gpuRequest = gpu;
@@ -279,10 +323,10 @@ export class SimEngine {
   private setTarget(seq: number | null, show: boolean, id: number): void {
     this.targetId = id;
     if (show && this.enabled) this.showProgress = true;
-    if (this.target === seq && !show) { if (!this.running) { this.ackId = id; this.postStatus(); } return; }
+    if (this.target === seq && !show) { if (!this.running && !this.loading) { this.ackId = id; this.postStatus(); } return; }
     this.target = seq;
     if (this.enabled) void this.pump();
-    else { this.ackId = id; this.postStatus(); }
+    else if (!this.loading) { this.ackId = id; this.postStatus(); }
   }
 
   private async pump(): Promise<void> {
@@ -310,26 +354,27 @@ export class SimEngine {
           this.snapshots.set(this.cutIdx, stock.snapshot());
           this.snapBytes += bytes;
         }
+        // 선삭은 빠르고 턴밀은 느리다: 바뀌는 자리에서 끊고 묶음을 다시 작게 시작한다
+        const mill = stock instanceof LatheMeshStock ? (program as LatheProgram).mill : null;
+        if (mill && mill[this.cutIdx] && (this.cutIdx === 0 || !mill[this.cutIdx - 1])) this.meshChunk = Math.min(this.meshChunk, 16);
         // 3D 복셀·턴밀은 한 선분이 무거워 작게 나눈다(메시지를 받을 틈을 주기 위해서이기도 하다)
-        const chunk = stock instanceof LatheMeshStock ? 64 : stock instanceof MeshStock ? 192 : stock instanceof VoxelStock || stock instanceof TurnMillStock ? 150 : isGpuStock(stock) ? stock.chunk : SIM_CHUNK_SEGMENTS;
+        const chunk = stock instanceof LatheMeshStock ? this.meshChunk : stock instanceof MeshStock ? 192 : stock instanceof VoxelStock || stock instanceof TurnMillStock ? 150 : isGpuStock(stock) ? stock.chunk : SIM_CHUNK_SEGMENTS;
         let end = Math.min(want, this.cutIdx + chunk);
         for (const pos of snapAt) if (pos > this.cutIdx && pos < end) { end = pos; break; }
         const from = this.cutIdx;
-        if (stock instanceof LatheMeshStock) {
-          try { stock.cutRange(program as LatheProgram, from, end); }
-          catch (e) {
-            // 메모리 부족 등 — 이유를 알리고 기본 엔진으로 처음부터 다시 한다
-            this.meshRequest = false;
-            this.fallBackToCpu('');
-            this.meshError = `초고정밀 계산에 실패해 기본 엔진으로 계산합니다: ${e instanceof Error ? e.message : String(e)}`;
-            runFrom = 0;
-            continue;
-          }
-        }
-        else if (stock instanceof MeshStock) {
-          const sp = program as SimProgram;
-          const tilted = sp.engine === 'voxel';
-          stock.cutRange(sp.seg, sp.tools as never, from, end, tilted ? sp.axes0 : null, tilted ? sp.axes1 : null);
+        if (mill) for (let i = from + 1; i < end; i++) if (mill[i] !== mill[from]) { end = i; break; }
+        if (SimEngine.isSolid(stock)) {
+          const t0 = performance.now();
+          try {
+            if (stock instanceof LatheMeshStock) stock.cutRange(program as LatheProgram, from, end);
+            else {
+              const sp = program as SimProgram, tilted = sp.engine === 'voxel';
+              stock.cutRange(sp.seg, sp.tools as never, from, end, tilted ? sp.axes0 : null, tilted ? sp.axes1 : null);
+            }
+          } catch (e) { this.leaveSolid(e); runFrom = 0; continue; }
+          const ms = performance.now() - t0;
+          if (ms > LATHE_MESH_SLICE_MS * 1.5) this.meshChunk = Math.max(8, this.meshChunk >> 1);
+          else if (ms < LATHE_MESH_SLICE_MS / 2 && end - from === this.meshChunk) this.meshChunk = Math.min(64, this.meshChunk * 2);
         } else if (stock instanceof TurnMillStock) stock.cutRange(program as LatheProgram, from, end);
         else if (stock instanceof LatheStock) stock.cutRange(program.seg, program.tools as (LatheTool | null)[], from, end, { pitch: (program as LatheProgram).threadPitch, height: (program as LatheProgram).threadHeight });
         else if (stock instanceof VoxelStock) stock.cutRange(program.seg, program.tools as never, (program as SimProgram).axes0, (program as SimProgram).axes1, from, end);
@@ -348,6 +393,7 @@ export class SimEngine {
         if ((this.live || this.showProgress) && nowMs - this.lastMesh > (stock instanceof TurnMillStock || (stock instanceof LatheMeshStock && stock.tiles) ? 1500 : this.showProgress ? 350 : LIVE_MESH_INTERVAL_MS)) this.refreshMesh();
         // 30ms 마다 한 번 양보해 새 요청(목표 변경 등)을 받고 진행률을 알린다
         if (this.cutIdx !== want && nowMs - this.lastYield > 30) {
+          if (!this.showProgress && nowMs - this.lastStatus > 250) { this.lastStatus = nowMs; this.postStatus(); }   // 재생이 '아직 계산 중'인 줄 알게
           if (this.showProgress) this.post({ t: 'progress', busy: true, pct: Math.min(1, (this.cutIdx - runFrom) / Math.max(1, want - runFrom)) });
           await new Promise<void>((r) => setTimeout(r, 0));
           this.lastYield = performance.now();
@@ -359,11 +405,22 @@ export class SimEngine {
       // 기다리는 사이 목표가 바뀌었으면(이 동안 들어온 요청은 running 때문에 무시됐다) 이어서 깎는다
       if (!this.stock || !this.program || !this.enabled || this.cutIdx === this.targetIndex()) break;
      }
+    } catch (e) {
+      this.meshError = `가공 형상 계산 오류: ${errorText(e)}`;      // 조용히 멈추지 않고 화면에 알린다
     } finally {
       this.running = false;
       this.ackId = this.targetId;
     }
+    clearTimeout(this.meshTimer);
+    const finished = this.showProgress;
     if (this.showProgress) { this.showProgress = false; this.post({ t: 'progress', busy: false, pct: 1 }); }
+    // 재생 중에는 목표마다 메쉬를 다시 만들지 않는다: 깎은 것만 먼저 알려 재생을 잇고, 메쉬는 만드는 시간의 두 배 간격으로 보낸다
+    const gap = Math.max(LIVE_MESH_INTERVAL_MS, this.meshCost * 2) - (performance.now() - this.lastMesh);
+    if (this.live && !finished && this.hasMesh && this.dirty && !isGpuStock(this.stock) && gap > 0) {
+      this.meshTimer = setTimeout(() => { if (!this.running && this.dirty && this.stock && this.enabled) this.refreshMesh(); }, gap);
+      this.postStatus();
+      return;
+    }
     if (this.dirty || !this.hasMesh) this.refreshMesh();
     else this.postStatus();
   }

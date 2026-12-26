@@ -1494,6 +1494,8 @@ class ProjectionOverlayWidget(QWidget):
     pick_toggled = pyqtSignal(bool)
     # v2.4.6: [가공형상즉시보기] 버튼(투영 버튼 옆) 토글.
     shape_toggled = pyqtSignal(bool)
+    # v3.0.1: 선반 [단면 3/4] 버튼 — 누를 때마다 3/4 → 1/2 → 원통(안드로이드와 같다).
+    section_changed = pyqtSignal(str)
     # v2.5.9: [테이블 회전] 버튼 토글(5축 재생 중 공구 고정·테이블 회전 표시).
     table_toggled = pyqtSignal(bool)
     # v2.6.0: [>>] 접이식 옵션 줄 — 펼침/접힘, 지난 경로 숨김 켜기/끄기, 표시 블록 수.
@@ -1570,6 +1572,8 @@ class ProjectionOverlayWidget(QWidget):
         self._fixed_item_count = row.count()
         self._lathe_mode = False
         self.drag_zoom_button = None
+        self.section_button = None
+        self._section_mode = '3q'
         self._view_group = QButtonGroup(self)
         self._view_buttons = {}
         self.shape_button = QPushButton("가공형상즉시보기")
@@ -1682,6 +1686,7 @@ class ProjectionOverlayWidget(QWidget):
     # 기존 "선반"(월드 XZ 정면) 뷰는 그 평면이 화면 깊이라 선으로 눌려
     # 보였다. 주축 방향에서 보는 이 뷰를 추가해 형상을 그대로 보여준다
     # (사용자 확정, 2026-09-06). 기존 "선반" 뷰/계산은 변경 없음.
+    SECTION_LABELS = {'3q': '단면 3/4', 'half': '단면 1/2', 'full': '원통'}
     LATHE_BUTTONS = (("ISO", "ISO"), ("선반", "LATHE"), ("XC", "LATHE_XC"))
 
     def set_projection_checked(self, view_type):
@@ -1843,6 +1848,7 @@ class ProjectionOverlayWidget(QWidget):
             if self.isVisible():
                 button.show()
         self.drag_zoom_button = None
+        self.section_button = None
         if buttons is self.LATHE_BUTTONS:
             # v1.6.5: 선반 뷰 전용 — 드래그로 그린 사각형만큼 한 번에
             # 확대하는 토글 버튼(밀링에는 없음, 기존 오빗/휠줌 그대로).
@@ -1857,6 +1863,15 @@ class ProjectionOverlayWidget(QWidget):
             if self.isVisible():
                 drag_zoom_button.show()
             self.drag_zoom_button = drag_zoom_button
+            section_button = QPushButton(self.SECTION_LABELS[self._section_mode])
+            section_button.setFocusPolicy(Qt.NoFocus)
+            section_button.setToolTip("선반 가공 형상 단면: 3/4 → 1/2 → 원통(전체)")
+            section_button.clicked.connect(self._on_section_clicked)
+            section_button.ensurePolished()
+            row.addWidget(section_button)
+            if self.isVisible():
+                section_button.show()
+            self.section_button = section_button
         # v2.4.6: [가공형상즉시보기]는 투영 버튼들 맨 끝(옆)에 둔다.
         # v2.5.9: [테이블 회전]은 밀링(5축)에만 둔다 — 선반은 C축 회전 시뮬레이션을 따로 쓴다.
         # v2.6.0: [테이블 회전]은 [>>] 안의 옵션 줄로 옮겼다(선반에서는 숨김).
@@ -1900,13 +1915,27 @@ class ProjectionOverlayWidget(QWidget):
 
     def button_labels(self):
         """현재 노출 중인 투영 버튼 텍스트(테스트/디버그용). 드래그줌
-        토글은 투영 버튼이 아니므로 제외한다."""
+        토글과 단면 버튼은 투영 버튼이 아니므로 제외한다."""
         return [
             self._row.itemAt(index).widget().text()
             for index in range(self._fixed_item_count, self._row.count())
             if self._row.itemAt(index).widget() is not None
-            and self._row.itemAt(index).widget() is not self.drag_zoom_button
+            and self._row.itemAt(index).widget() not in (self.drag_zoom_button, self.section_button)
         ]
+
+    def _on_section_clicked(self):
+        order = list(self.SECTION_LABELS)
+        self.set_section_mode(order[(order.index(self._section_mode) + 1) % len(order)])
+        self.section_changed.emit(self._section_mode)
+
+    def set_section_mode(self, mode):
+        """단면 버튼 글자를 지금 보기에 맞춘다(신호는 내지 않는다)."""
+        if mode not in self.SECTION_LABELS or mode == self._section_mode:
+            return
+        self._section_mode = mode
+        if self.section_button is not None:
+            self.section_button.setText(self.SECTION_LABELS[mode])
+            self._fit_to_contents()
 
     def _on_view_clicked(self, value):
         self.set_projection_checked(value)
@@ -3490,6 +3519,8 @@ class LatheStockDialog(QDialog):
         self.section_combo.setCurrentIndex(section_idx if section_idx >= 0 else 0)
         self.viewer.sim_color_mode = self.color_mode_combo.currentData()
         self.viewer.sim_section_mode = self.section_combo.currentData()
+        if getattr(self.viewer, 'projection_overlay', None) is not None:
+            self.viewer.projection_overlay.set_section_mode(self.viewer.sim_section_mode)
         visible_val = settings.value('toolpath_visible', True)
         self.toolpath_check.setChecked(str(visible_val).lower() in ('1', 'true'))
         settings.endGroup()
@@ -3886,6 +3917,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             overlay.projection_clicked.connect(self.set_camera_projection)
             overlay.pick_toggled.connect(self.set_pick_mode)
             overlay.shape_toggled.connect(self._on_shape_button_toggled)
+            overlay.section_changed.connect(self._on_section_button)
+            overlay.set_section_mode(self._saved_section_mode())
             overlay.set_table_checked(self.table_rotation_on)
             overlay.table_toggled.connect(self._on_table_rotation_toggled)
             overlay.trail_toggled.connect(self.set_trail_hide)
@@ -4616,7 +4649,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self._sim_no_tool_moves = 0
         self._stock_dialog = None
         self._lathe_stock_dialog = None
-        self.sim_section_mode = '3q'          # 선반 단면 보기: '3q'/'half'/'full'
+        self.sim_section_mode = self._saved_section_mode()   # 선반 단면 보기: '3q'/'half'/'full'
         self._sim_lathe_excluded = {}         # 공구번호 -> 제외 사유(선반)
         self._sim_lathe_notes = []            # 선반 진단 안내(날장 무제한 등)
         self._sim_turnmill_moves = 0          # 선반의 M35(턴밀) 절삭 이동 수
@@ -5523,7 +5556,23 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         if mode not in dict(nc_lathe_sim.SECTION_MODES):
             return
         self.sim_section_mode = mode
+        overlay = getattr(self, 'projection_overlay', None)
+        if overlay is not None:
+            overlay.set_section_mode(mode)
         self._sim_request_mesh_refresh(force=True)
+
+    def _saved_section_mode(self):
+        mode = self.settings.value(LatheStockDialog._SETTINGS_GROUP + '/section', '3q')
+        return mode if mode in dict(nc_lathe_sim.SECTION_MODES) else '3q'
+
+    def _on_section_button(self, mode):
+        """v3.0.1: 뷰어의 단면 버튼. 소재 창의 [보기]와 같은 값이라 저장하고 열린 창에도 맞춘다."""
+        self.set_sim_section_mode(mode)
+        self.settings.setValue(LatheStockDialog._SETTINGS_GROUP + '/section', mode)
+        dialog = self._lathe_stock_dialog
+        if dialog is not None:
+            with QSignalBlocker(dialog.section_combo):
+                dialog.section_combo.setCurrentIndex(dialog.section_combo.findData(mode))
 
     def _lathe_sim_diagnosis(self):
         """선반 소재가 하나도 깎이지 않았을 때 이유(사람이 읽는 문장)."""

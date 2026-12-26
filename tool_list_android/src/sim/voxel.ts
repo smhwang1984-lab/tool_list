@@ -122,13 +122,39 @@ export class VoxelStock {
       const h = lut[kk]! * (1 - frac) + lut[kk + 1]! * frac;
       return s >= h;
     };
+    // 깎일 수 있는 점은 공구 축 방향·이동 방향·그 둘에 수직인 방향으로 저마다 정해진 띠 안에 있다. 칸 한 줄(k)에서는 띠가
+    // 구간이 되므로 그 구간만 본다. 날장이 무제한인 공구가 비스듬히 서면 바운딩 박스가 소재 전체가 되어 매우 느렸다(결과는 같다).
+    const dp = Math.sqrt(dp2);
+    let e1x: number, e1y: number, e1z: number;
+    if (dp > 1e-9) { e1x = dpx / dp; e1y = dpy / dp; e1z = dpz / dp; }
+    else {
+      if (Math.abs(ux) < 0.6) { e1x = 0; e1y = uz; e1z = -uy; } else { e1x = -uz; e1y = 0; e1z = ux; }
+      const l = Math.hypot(e1x, e1y, e1z) || 1;
+      e1x /= l; e1y /= l; e1z /= l;
+    }
+    const e2x = uy * e1z - uz * e1y, e2y = uz * e1x - ux * e1z, e2z = ux * e1y - uy * e1x;
+    const pad = radius + 1e-6;
+    const slabs = [
+      [ux, uy, uz, Math.min(0, dpar) - 1e-6, length + Math.max(0, dpar) + 1e-6],
+      [e1x, e1y, e1z, -pad, dp + pad],
+      [e2x, e2y, e2z, -pad, pad],
+    ] as const;
+    const wz0 = this.z0 + 0.5 * rz - az;
     let removed = 0;
     for (let i = i0; i <= i1; i++) {
       const wx = this.x0 + (i + 0.5) * rx - ax;
       for (let j = j0; j <= j1; j++) {
         const wy = this.y0 + (j + 0.5) * ry - ay;
         const base = (i * ny + j) * nz;
-        for (let k = k0; k <= k1; k++) {
+        let ka = k0, kb = k1;
+        for (const [sx, sy, sz, lo, hi] of slabs) {
+          const c = wx * sx + wy * sy + wz0 * sz, g = sz * rz;
+          if (Math.abs(g) < 1e-9) { if (c < lo - 1e-5 || c > hi + 1e-5) kb = -1; continue; }
+          const u = (lo - c) / g, v = (hi - c) / g;
+          ka = Math.max(ka, Math.floor(Math.min(u, v)));
+          kb = Math.min(kb, Math.ceil(Math.max(u, v)));
+        }
+        for (let k = ka; k <= kb; k++) {
           if (!this.occ[base + k]) continue;
           const wz = this.z0 + (k + 0.5) * rz - az;
           const s0 = wx * ux + wy * uy + wz * uz;
@@ -161,7 +187,8 @@ export class VoxelStock {
   /** seg[from, to) 를 순서대로 깎는다. axes0/axes1 은 선분 시작/끝의 공구 축(단위벡터, count*3) */
   cutRange(
     seg: SimSegments, tools: readonly (ToolShape | null)[], axes0: Float64Array, axes1: Float64Array, from: number, to: number,
-  ): void {
+  ): number {
+    let total = 0;
     const resMin = Math.min(...this.step);
     const x1 = this.x0 + this.nx * this.step[0], y1 = this.y0 + this.ny * this.step[1], z1 = this.z0 + this.nz * this.step[2];
     for (let m = from; m < to; m++) {
@@ -190,9 +217,11 @@ export class VoxelStock {
         if (nu > 1e-12) { ux /= nu; uy /= nu; uz /= nu; } else { ux = a0[0]!; uy = a0[1]!; uz = a0[2]!; }
         removed += this.stamp(ax + dx * ta, ay + dy * ta, az + dz * ta, ax + dx * tb, ay + dy * tb, az + dz * tb, ux, uy, uz, lut, radius, invStep, length, color);
       }
+      total += removed;
       if (removed > 0 && seg.rapid[m]) this.rapidWarnings.push({ src: seg.src[m]! >= 0 ? seg.src[m]! : null, seq: seg.seq1[m]! });
     }
     this.version++;
+    return total;
   }
 }
 

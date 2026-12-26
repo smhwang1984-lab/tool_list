@@ -64,13 +64,20 @@ export interface SimLayer {
   hasStock(): boolean;
   /** 계산이 목표 위치를 아직 못 따라온 상태 (재생을 잠깐 기다리게 하는 용도) */
   lagging(): boolean;
+  /** 계산 스레드가 마지막으로 소식을 보낸 시각(performance.now) — 멈춘 것과 느린 것을 가른다 */
+  heardAt(): number;
   dispose(): void;
 }
 
-/** pct: 0~1, busy=false 이면 끝난 것 */
-export type SimProgress = (busy: boolean, pct: number) => void;
+/** pct: 0~1, busy=false 이면 끝난 것. solid: 기본 엔진 형상을 먼저 보여 주고 솔리드를 마저 계산하는 중 */
+export type SimProgress = (busy: boolean, pct: number, solid: boolean) => void;
 
-const EMPTY: EngineStatus = { hasStock: false, busy: false, cells: 0, nx: 0, ny: 0, nz: 1, resolution: 0, cutSegments: 0, rapidLines: [], gpu: false, gpuFallback: '', mesh: false, meshTris: 0, meshError: '', ack: 0 };
+/** 이 시간 동안 목표가 그대로면(재생이 멈추면) 기본 엔진 형상을 솔리드로 바꾼다 */
+const SETTLE_MS = 400;
+/** 솔리드가 이만큼 못 따라오면 기본 엔진 형상으로 바꿔 보인다 */
+const BEHIND_MS = 500;
+
+const EMPTY: EngineStatus = { hasStock: false, busy: false, cells: 0, nx: 0, ny: 0, nz: 1, resolution: 0, cutSegments: 0, rapidLines: [], gpu: false, gpuFallback: '', mesh: false, meshTris: 0, meshError: '', ack: 0, fresh: false };
 
 /** 소재 범위가 지금 프로그램 종류에 맞아 소재를 만들 수 있나 (SimEngine.makeStock 의 null 조건과 같다) */
 function canMake(program: SimProgram | LatheProgram | null, bounds: Bounds | LatheBounds | null): boolean {
@@ -101,6 +108,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
   let live = false;
   let remote: EngineStatus = EMPTY;
   let sentId = 0;
+  let heardAt = 0;
 
   // 고해상도 엔진(GPU): 이 화면의 WebGL 문맥을 같이 써야 하므로 메인 스레드에서 돈다(기본 엔진은 Worker).
   const probe: GpuProbe | null = renderer ? gpuProbe(renderer) : null;
@@ -152,10 +160,17 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
   let solidId = 0;
 
   const onMessage = (m: OutMsg, from: 'cpu' | 'gpu'): void => {
+    heardAt = performance.now();
     if (m.t === 'solid') { solidWait.get(m.id)?.(m); solidWait.delete(m.id); return; }
     if ((from === 'gpu') !== useGpu) return;      // 지금 쓰지 않는 엔진의 늦은 메시지는 버린다
-    if (m.t === 'progress') { onProgress(m.busy, m.pct); return; }
+    if (m.t === 'progress') { onProgress(m.busy, m.pct, previewOn); return; }
     remote = m.status;
+    if (previewOn) {
+      if (m.t === 'mesh') solidData = m.mesh;
+      pick();
+      onChange();
+      return;
+    }
     if (m.t === 'mesh') {
       if (m.gpu && enabled) { showGpu(m.gpu); }
       else if (m.mesh && enabled) { hideGpu(); showMesh(m.mesh); }
@@ -164,19 +179,69 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
     onChange();
   };
 
+  // 초고정밀(솔리드)은 휴대폰에서 재생보다 훨씬 느리다. 기본 엔진을 따로 함께 돌려 재생·즉시 보기에는 그 형상을 바로
+  // 보여 주고, 솔리드가 같은 위치까지 다 깎으면 솔리드로 바꾼다. 솔리드가 재생을 따라오면 계속 솔리드로 보인다.
+  let previewOn = false;
+  let previewData: MeshData | null = null, solidData: MeshData | null = null;
+  let previewAck = 0;
+  let shown: MeshData | null = null;
+  let showingSolid = false;
+  let targetAt = 0, behindSince = 0;
+  let pickTimer: ReturnType<typeof setTimeout> | undefined;
+  const pick = (): void => {
+    clearTimeout(pickTimer);
+    if (!previewOn) return;
+    const now = performance.now();
+    const caught = remote.ack === sentId && remote.fresh && !!solidData;
+    if (caught) behindSince = 0; else if (!behindSince) behindSince = now;
+    if (caught && now - targetAt >= SETTLE_MS) showingSolid = true;
+    else if (!caught && now - behindSince >= BEHIND_MS) showingSolid = false;
+    if (caught !== showingSolid) pickTimer = setTimeout(pick, 120);
+    const want = (showingSolid ? solidData : null) ?? previewData ?? solidData;
+    if (!enabled || !want) { disposeMesh(); group.visible = false; shown = null; dirtyView(); return; }
+    if (want !== shown) { shown = want; hideGpu(); showMesh(want); dirtyView(); }
+  };
+  const dirtyView = (): void => onChange();
+  let sendPreview: ((m: InMsg) => void) | null = null;
+  let stopPreview = (): void => {};
+  const onPreview = (m: OutMsg): void => {
+    if (!previewOn || m.t === 'progress' || m.t === 'solid') return;
+    previewAck = m.status.ack;
+    heardAt = performance.now();
+    if (m.t === 'mesh') previewData = m.mesh;
+    pick();
+  };
+  const startPreview = (): ((m: InMsg) => void) => {
+    if (!sendPreview) {
+      const w = spawn(onPreview);
+      sendPreview = w.send; stopPreview = w.stop;
+      sendPreview({ t: 'live', on: live });
+      if (sectionMode) sendPreview({ t: 'section', m: sectionMode });
+      if (lastSource) sendPreview({ t: 'program', source: lastSource });
+    }
+    return sendPreview;
+  };
+  const endPreview = (): void => {
+    clearTimeout(pickTimer);
+    stopPreview(); stopPreview = () => {}; sendPreview = null;
+    previewOn = false; previewData = null; solidData = null; shown = null; showingSolid = false;
+  };
+  let sectionMode: SectionMode | null = null;
+  let crashed = '';
+
   // Worker 로 계산한다. 못 만들면(오래된 WebView 등) 같은 엔진을 메인 스레드에서 돌린다.
-  let sendCpu: (m: InMsg) => void;
-  let terminate = (): void => {};
-  try {
-    const worker = new Worker(new URL('../sim/simWorker.ts', import.meta.url), { type: 'module' });
-    worker.onmessage = (e: MessageEvent<OutMsg>) => onMessage(e.data, 'cpu');
-    worker.onerror = () => { /* 계산 오류가 화면을 멈추지 않게 한다 */ };
-    sendCpu = (m) => worker.postMessage(m);
-    terminate = () => worker.terminate();
-  } catch {
-    const engine = new SimEngine((m) => onMessage(m, 'cpu'));
-    sendCpu = (m) => engine.handle(m);
+  function spawn(on: (m: OutMsg) => void): { send: (m: InMsg) => void; stop: () => void } {
+    try {
+      const worker = new Worker(new URL('../sim/simWorker.ts', import.meta.url), { type: 'module' });
+      worker.onmessage = (e: MessageEvent<OutMsg>) => on(e.data);
+      worker.onerror = (e) => { crashed = `가공 형상 계산 스레드 오류: ${e.message || '알 수 없음'}`; onChange(); };
+      return { send: (m) => worker.postMessage(m), stop: () => worker.terminate() };
+    } catch {
+      const engine = new SimEngine(on);
+      return { send: (m) => engine.handle(m), stop: () => engine.release() };
+    }
   }
+  const { send: sendCpu, stop: terminate } = spawn((m) => onMessage(m, 'cpu'));
   let gpuEngine: SimEngine | null = null;
   const gpuFactory = (b: Bounds, res: number): GpuStockLike | null => {
     if (!renderer || !probe?.ok) return null;
@@ -194,6 +259,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
 
   let req: { bounds: Bounds | LatheBounds | null; resolution: SimResolution; on: boolean } | null = null;
   let zoomed = false;
+  let lastSeq: number | null = null;
   const isMeshRes = (r: SimResolution): boolean => typeof r === 'object' && r !== null && 'mesh' in r;
   const applyStock = (b: Bounds | LatheBounds | null, resolution: SimResolution, on: boolean, zoom: boolean): void => {
     bounds = b;
@@ -208,6 +274,13 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       useGpu = wantGpu;
     }
     const cpuRes = typeof resolution === 'object' ? null : resolution;
+    crashed = '';
+    endPreview();
+    if (wantMesh && canMake(program, b)) {
+      const go = startPreview();
+      previewOn = true;
+      go({ t: 'stock', bounds: b, resolution: null, enabled: on, preview: true });
+    }
     send({ t: 'stock', bounds: b, resolution: cpuRes, enabled: on, mesh: wantMesh, gpu: wantGpu ? { cells: (resolution as { gpu: number | null }).gpu, zoom, max: !zoom && !!(resolution as { max?: boolean }).max } : null });
   };
 
@@ -218,6 +291,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       if (bounds && !canMake(program, bounds)) enabled = false;
       sendCpu({ t: 'program', source });          // 두 엔진 모두 같은 프로그램을 가진다(엔진을 바꿔도 다시 보낼 필요가 없게)
       gpuEngine?.handle({ t: 'program', source });
+      if (previewOn) { solidData = null; previewData = null; behindSince = 0; sendPreview?.({ t: 'program', source }); }
     },
     setStock(b, resolution, on) {
       req = { bounds: b, resolution, on };
@@ -246,17 +320,24 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       enabled = on && canMake(program, bounds);
       group.visible = enabled;
       send({ t: 'enabled', on });
+      if (previewOn) { sendPreview?.({ t: 'enabled', on }); pick(); }
       onChange();
     },
-    setLive(on) { live = on; sendCpu({ t: 'live', on }); gpuEngine?.handle({ t: 'live', on }); },
-    setSection(m) { sendCpu({ t: 'section', m }); gpuEngine?.handle({ t: 'section', m }); },
-    setTarget(seq, show = false) { send({ t: 'target', seq, show, id: ++sentId }); },
-    lagging: () => enabled && canMake(program, bounds) && remote.ack !== sentId,
+    setLive(on) { live = on; sendCpu({ t: 'live', on }); gpuEngine?.handle({ t: 'live', on }); sendPreview?.({ t: 'live', on }); },
+    setSection(m) { sectionMode = m; sendPreview?.({ t: 'section', m }); sendCpu({ t: 'section', m }); gpuEngine?.handle({ t: 'section', m }); },
+    setTarget(seq, show = false) {
+      const m: InMsg = { t: 'target', seq, show, id: ++sentId };
+      if (seq !== lastSeq) { lastSeq = seq; targetAt = performance.now(); }
+      send(m);
+      if (previewOn) { sendPreview?.(m); pick(); }
+    },
+    heardAt: () => heardAt,
+    lagging: () => enabled && canMake(program, bounds) && remote.ack !== sentId && !(previewOn && previewAck === sentId),
     status() {
       const engine = (program?.engine ?? 'zmap') as SimStatus['engine'];
       return {
-        enabled, live, busy: remote.busy, cells: remote.cells, nx: remote.nx, ny: remote.ny, nz: remote.nz, engine,
-        resolution: remote.resolution, gpu: remote.gpu, gpuFallback: remote.gpuFallback, mesh: remote.mesh, meshTris: remote.meshTris, meshError: remote.meshError, zoom: zoomed, cutSegments: remote.cutSegments, totalSegments: program?.seg.count ?? 0,
+        enabled, live, busy: remote.busy || (previewOn && remote.ack !== sentId), cells: remote.cells, nx: remote.nx, ny: remote.ny, nz: remote.nz, engine,
+        resolution: remote.resolution, gpu: remote.gpu, gpuFallback: remote.gpuFallback, mesh: remote.mesh, meshTris: remote.meshTris, meshError: remote.meshError || crashed, zoom: zoomed, cutSegments: remote.cutSegments, totalSegments: program?.seg.count ?? 0,
         tilted: program?.tilted ?? 0, excluded: program?.excluded ?? [], noToolMoves: program?.noToolMoves ?? 0,
         rapidLines: remote.rapidLines, hasStock: canMake(program, bounds),
       };
@@ -269,6 +350,16 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
         const m = buildSimMesh(gpuStock, toolColorForIndex, 1000, false);
         return writeStlBinary(m.positions, m.indices);
       }
+      if (previewOn && enabled) {
+        // 미리 보기 형상이 아니라 다 깎은 솔리드를 저장한다. 기다리는 사이 소재·프로그램이 바뀌면 그만둔다.
+        const was = req, src = lastSource;
+        while (remote.ack !== sentId || !remote.fresh || !solidData) {
+          await new Promise((r) => setTimeout(r, 200));
+          if (!previewOn || !enabled || req !== was || lastSource !== src || crashed) return null;
+        }
+        if (program?.engine !== 'lathe' && program?.engine !== 'lathe3d') return writeStlBinary(solidData.positions, solidData.indices);
+      }
+      for (let i = 0; i < 50 && enabled && mesh && !remote.fresh; i++) await new Promise((r) => setTimeout(r, 100));   // 재생 중 미뤄 둔 메쉬
       if (!mesh || !enabled) return null;
       if (remote.mesh && (program?.engine === 'lathe' || program?.engine === 'lathe3d')) {
         // 화면 메쉬는 단면을 잘라 낸 것이라 계산 스레드에 닫힌 전체 형상을 따로 받는다
@@ -281,6 +372,6 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       if (!idx) return null;
       return writeStlBinary(pos.array as Float32Array, idx.array as Uint32Array);
     },
-    dispose() { terminate(); gpuEngine?.release(); surface?.dispose(); disposeMesh(); parent.remove(group); },
+    dispose() { endPreview(); terminate(); gpuEngine?.release(); surface?.dispose(); disposeMesh(); parent.remove(group); },
   };
 }

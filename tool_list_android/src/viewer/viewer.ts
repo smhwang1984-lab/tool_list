@@ -201,9 +201,9 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
   scene.add(workGroup);
   const group = new THREE.Group();
   workGroup.add(group);
-  const sim: SimLayer = createSimLayer(workGroup, () => { dirty = true; instantBtn.disabled = !sim.hasStock(); hooks.onSimChange?.(); }, (busy, pct) => {
+  const sim: SimLayer = createSimLayer(workGroup, () => { dirty = true; instantBtn.disabled = !sim.hasStock(); hooks.onSimChange?.(); }, (busy, pct, solid) => {
     progressBox.hidden = !busy;
-    if (busy) progressBox.textContent = `가공 형상 ${Math.round(pct * 100)}%`;
+    if (busy) progressBox.textContent = `${solid ? '초고정밀 계산' : '가공 형상'} ${Math.round(pct * 100)}%`;
   }, renderer);
   // 화면 가운데 진행률(가공 형상 계산 중)
   const progressBox = el('div', { class: 'v-progress' });
@@ -499,6 +499,7 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
   };
   instantBtn.addEventListener('click', () => {
     if (!result) return;
+    stopPlaying();                 // 재생 중이면 다음 프레임이 목표를 재생 위치로 되돌려 즉시 보기가 바로 취소된다
     let end: number | null = null;
     for (const path of result.tool_paths.values()) for (let i = path.length - 1; i >= 0; i--) { const n = path[i]!; if (n.valid) { if (end === null || n.seq > end) end = n.seq; break; } }
     sim.setEnabled(true);
@@ -1233,11 +1234,11 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
   let animClock: number | null = null;
   const tick = (now: number): void => {
     raf = requestAnimationFrame(tick);
-    // 실시간 형상: 계산이 재생 위치를 못 따라오면 잠깐 기다린다(최대 3초 — 계산이 멈춘 경우 재생이 영영 서지 않게)
+    // 실시간 형상: 계산이 재생 위치를 못 따라오면 기다린다. 계산 스레드가 3초 동안 소식이 없으면(멈춘 경우) 그냥 재생한다
     let hold = false;
     if (playing && simLive && sim.lagging()) {
       holdSince ??= now;
-      hold = now - holdSince < 3000;
+      hold = now - Math.max(holdSince, sim.heardAt()) < 3000;
     } else holdSince = null;
     const rotating = playing && tableAnimating();
     if (playing && result && (hold || rotating)) { lastFrame = now; virtualTime = elapsedSecondsAtSeq(result, seqNow, sortedKeys); }

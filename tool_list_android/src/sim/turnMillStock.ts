@@ -14,7 +14,9 @@ export function turnmillVoxelBounds(b: LatheBounds): Bounds {
   const r = b.r[1];
   return { X: b.z, Y: [-r, r], Z: [-r, r] };
 }
-export function turnmillVoxelResolution(b: LatheBounds): number { return autoResolution3d(turnmillVoxelBounds(b), TURNMILL_TARGET_VOXELS); }
+/** 초고정밀을 계산하는 동안 잠깐 보이는 형상은 거칠어도 되므로 칸을 줄여 빠르게 한다 */
+export const TURNMILL_PREVIEW_VOXELS = 800_000;
+export function turnmillVoxelResolution(b: LatheBounds, target = TURNMILL_TARGET_VOXELS): number { return autoResolution3d(turnmillVoxelBounds(b), target); }
 
 export class TurnMillStock {
   readonly lathe: LatheStock;
@@ -101,13 +103,7 @@ export class TurnMillStock {
       while (b < to && (p.mill[b] === 1) === mill) b++;
       if (mill) {
         this.sync();
-        let before = 0;
-        const o = this.voxel.occ;
-        for (let i = 0; i < o.length; i++) before += o[i]!;
-        this.voxel.cutRange(p.seg, p.millTools, p.axes0, p.axes1, a, b);
-        let after = 0;
-        for (let i = 0; i < o.length; i++) after += o[i]!;
-        if (after < before) { this.milled = true; this.sectionCache = null; }
+        if (this.voxel.cutRange(p.seg, p.millTools, p.axes0, p.axes1, a, b) > 0) { this.milled = true; this.sectionCache = null; }
         this.rapidWarnings.push(...this.voxel.rapidWarnings);
         this.voxel.rapidWarnings = [];
       } else {

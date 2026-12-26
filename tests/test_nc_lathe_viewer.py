@@ -464,6 +464,24 @@ M30
         dialog._set_resolution_key('0.05')
         self.assertTrue(dialog.quality_combo.isEnabled())
 
+    def test_section_button_cycles_saves_and_follows_the_dialog(self):
+        viewer = self.viewer
+        overlay = viewer.projection_overlay
+        self.assertEqual(overlay.section_button.text(), '단면 3/4')
+        dialog = viewer.open_stock_dialog()
+        seen = []
+        for _ in range(3):
+            overlay.section_button.click()
+            seen.append((overlay.section_button.text(), viewer.sim_section_mode, dialog.section_combo.currentData(),
+                         viewer.settings.value('lathe_stock/section')))
+        self.assertEqual(seen, [('단면 1/2', 'half', 'half', 'half'), ('원통', 'full', 'full', 'full'), ('단면 3/4', '3q', '3q', '3q')])
+        dialog.section_combo.setCurrentIndex(dialog.section_combo.findData('full'))
+        self.assertEqual(overlay.section_button.text(), '원통')
+        overlay.set_lathe_mode(False)
+        self.assertIsNone(overlay.section_button)              # 밀링에는 없다
+        overlay.set_lathe_mode(True)
+        self.assertEqual(overlay.section_button.text(), '원통')
+
     def test_solid_engine_is_disabled_without_the_library(self):
         from unittest import mock
         viewer = self.load()

@@ -492,7 +492,11 @@ function mount(root: HTMLElement): void {
         holderOf: (values) => collision.holderOf(values),
         onWebglFailed: (msg) => { fallback2d = createFallback2D(viewerView, msg); },
         onLiveToggle: () => filterPanel.setLive(!filterPanel.liveOn()),
-        onSimChange: () => { const has = !!viewer?.simStatus().hasStock; btnStockClear.disabled = !has; btnStl.disabled = !has; },
+        onSimChange: () => {
+          const st = viewer?.simStatus();
+          btnStockClear.disabled = !st?.hasStock; btnStl.disabled = !st?.hasStock;
+          if (st && st.meshError !== simErrorShown) { simErrorShown = st.meshError; if (simErrorShown) toast(simErrorShown); }
+        },
       });
       viewer?.setStopOptions(filterPanel.stopMenu);
       viewer?.setSimLive(filterPanel.liveOn());
@@ -562,6 +566,7 @@ function mount(root: HTMLElement): void {
   };
   /** 원본 v2.6.6: 소재 [적용]은 묻지 않고 바로 가공 시뮬레이션 — PG 매칭·실시간 형상을 자동으로 켠다.
    *  [가공형상 즉시 보기]는 누를 때만 보이는 버튼이라 늘 꺼진 채 시작한다. */
+  let simErrorShown = '';
   const applyStockAuto = (bounds: Parameters<NonNullable<typeof viewer>['applyStock']>[0], res: SimResolution): void => {
     filterPanel.setLive(true);
     viewer?.applyStock(bounds, res, true);
@@ -570,6 +575,8 @@ function mount(root: HTMLElement): void {
   };
   btnStockClear.addEventListener('click', clearStock);
   btnStl.addEventListener('click', async () => {
+    const now = viewer?.simStatus();
+    if (now?.mesh && now.busy) toast('초고정밀 계산이 끝나면 STL을 저장합니다.');
     const bytes = await viewer?.exportStl();
     if (!bytes) { toast('내보낼 가공 형상이 없습니다. 소재를 적용하고 가공 형상을 표시하세요.'); return; }
     void import('./platform/files').then(async ({ saveAs }) => {

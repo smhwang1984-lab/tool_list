@@ -15,6 +15,14 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
   page.setDefaultTimeout(8000);
   page.on('pageerror', (e) => check('페이지 오류', false, e.message));
+  // 계산 스레드가 보낸 형상(깎은 선분 수)을 적어 둔다
+  await page.addInitScript(() => {
+    const W = window.Worker;
+    window.__m = [];
+    window.Worker = class extends W {
+      constructor(...a) { super(...a); this.addEventListener('message', (e) => { if (e.data?.t === 'mesh') window.__m.push({ cut: e.data.status.cutSegments, solid: e.data.status.mesh }); }); }
+    };
+  });
   await page.goto('http://localhost:4187/');
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('text=파일 열기')]);
   await chooser.setFiles(nc);
@@ -33,13 +41,28 @@ try {
   await sel.selectOption('mesh:ultra');
   await page.screenshot({ path: `${out}/lathe_dialog.png` });
   await page.click('dialog .dlg-foot button:has-text("적용")');
+  await page.locator('.tool-btn:has(span:text-is("소재"))').click();
+  await page.evaluate(() => { window.__total = Number(/깎은 선분 \d+\/(\d+)/.exec(document.querySelector('.stock-status').textContent)[1]); });
+  await page.click('dialog .dlg-foot button:has-text("닫기")');
   // 앱은 커서 위치까지만 깎는다 — [가공형상 즉시 보기]로 끝까지 깎는다
   await page.locator('button:has-text("옵션 열기")').click();
+  // 정지 옵션을 끄고 재생한다: 형상이 재생을 따라와야 한다. 재생 중에 즉시 보기를 눌러도 끝까지 깎은 형상이 나와야 한다(v2.4.1)
+  for (const t of ['정지', '옵션정지']) await page.locator(`label:has(span:text-is("${t}")) input, label:text-is("${t}") input`).first().uncheck();
+  await page.locator('.v-play select').selectOption('50');
+  await page.evaluate(() => { window.__m = []; });
+  await page.locator('button.v-playbtn').click();
+  await page.waitForTimeout(4000);
+  const during = await page.evaluate(() => window.__m.map((x) => x.cut));
+  check('재생 중 형상 갱신', new Set(during).size >= 4, JSON.stringify(during));
+  await page.evaluate(() => { window.__m = []; });
   const t0 = Date.now();
   await page.click('button:has-text("가공형상 즉시 보기")');
-  // 진행률 표시가 나타났다 사라지면 끝난 것이다(소재 창을 다시 열면 처음부터 다시 그린다)
-  await page.waitForTimeout(700);
-  await page.waitForFunction(() => [...document.querySelectorAll('.v-progress')].every((x) => x.hidden || getComputedStyle(x).display === 'none'), null, { timeout: 90000 });
+  const total = await page.evaluate(() => window.__total);
+  await page.waitForFunction((n) => window.__m.some((x) => x.cut === n), total, { timeout: 30000 }).then(
+    () => console.log(`즉시 보기 첫 형상 ${((Date.now() - t0) / 1000).toFixed(1)}초`), () => check('재생 중 즉시 보기', false));
+  await page.screenshot({ path: `${out}/lathe_instant.png` });
+  // 솔리드가 끝까지 깎은 형상을 보낼 때까지 기다린다
+  await page.waitForFunction((n) => window.__m.some((x) => x.solid && x.cut === n), total, { timeout: 110000 });
   console.log(`계산 ${((Date.now() - t0) / 1000).toFixed(1)}초`);
   await page.waitForTimeout(500);
   await page.screenshot({ path: `${out}/lathe_solid.png` });
