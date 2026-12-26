@@ -529,8 +529,8 @@ M30
             self.assertTrue(viewer.sim_wait())
         self.assertAlmostEqual(viewer.sim_stock.volume(), full, places=3)
 
-    def test_lathe_paths_are_split_finer_but_milling_is_unchanged(self):
-        """선반 원호와 C축 회전 절삭은 현 오차 0.005 mm, 급속과 밀링은 예전 간격 그대로."""
+    def test_lathe_and_milling_arcs_are_split_within_5_microns(self):
+        """선반 원호·C축 회전 절삭·밀링 원호(v3.0.2)는 현 오차 0.005 mm, C축 급속은 예전 간격 그대로."""
         def points(program, machine, marker):
             viewer = self.viewer
             viewer.current_machine_type = machine
@@ -547,7 +547,7 @@ M30
         self.assertLessEqual(np.max(50.0 - np.hypot(mid[:, 1], mid[:, 2])), 0.005 + 1e-6)
         self.assertEqual(len(points(turn % 'G0C90.', LATHE, 'G0C90.')), 18)
         mill = points('O1\nT1M6\nG90G54G0X0Y0\nG43Z5.H1\nG2X40.Y0I20.J0F100\nM30\n%', MILLING, 'G2X40.Y0I20.J0F100')
-        self.assertEqual(len(mill), int(np.ceil(np.pi / (2 * np.arccos(1 - 0.05 / 20.0)))))
+        self.assertEqual(len(mill), int(np.ceil(np.pi / (2 * np.arccos(1 - 0.005 / 20.0)))))
 
     def test_dialog_rejects_bore_not_smaller_than_diameter(self):
         viewer = self.load()

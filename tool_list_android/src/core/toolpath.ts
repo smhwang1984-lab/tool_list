@@ -16,10 +16,11 @@ const ARC_PLANE_AXES: Record<string, [number, number, number, 'i' | 'j' | 'k', '
   LATHE_G17: [2, 1, 0, 'i', 'j'],
   LATHE_G19: [1, 0, 2, 'j', 'k'],
 };
-const ARC_CHORD_TOLERANCE_MM = 0.05;
+/** 원본 v3.0.2: 밀링 원호도 0.005 mm 로 나눈다(전에는 0.05). 상한 2880 은 온원 반경 약 8,400 mm 까지 이 오차를 지킨다. */
+const ARC_CHORD_TOLERANCE_MM = 0.005;
 const ARC_MIN_SEGMENTS = 6;
-const ARC_MAX_SEGMENTS = 720;
-/** 원본 v3.0.0: 선반 경로(원호·C축 회전 절삭)는 0.005 mm 로 나눈다. 밀링은 0.05 그대로. */
+const ARC_MAX_SEGMENTS = 2880;
+/** 원본 v3.0.0: 선반 경로(원호·C축 회전 절삭)의 현 오차 */
 const LATHE_CHORD_TOLERANCE_MM = 0.005;
 const LATHE_C_ARC_STEP_DEG = 5.0;
 // 원본 v2.6.5: 7000 -> 24000(사용자 지정). 장비 설정의 "급속 속도"가 있으면 그 값을 쓴다.

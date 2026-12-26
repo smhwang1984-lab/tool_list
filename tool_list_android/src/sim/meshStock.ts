@@ -391,11 +391,15 @@ export class MeshStock {
     for (const idx of list) {
       const sel = this.pending[idx]!;
       if (!sel.length) continue;
-      const old = this.tiles[idx]!;
-      const res = this.m.Manifold.difference([old, ...sel]);
-      res.status();
-      this.tiles[idx] = res;
-      this.drop(old);
+      // 원본 v3.0.2: 스윕을 하나씩 뺀다. 한꺼번에 넘기면 겹친 스윕끼리의 합집합을 먼저 만들어 훨씬 느리다(결과 부피는 같다)
+      for (const s of sel) {
+        const old = this.tiles[idx]!;
+        if (old.isEmpty()) break;
+        const res = old.subtract(s);
+        res.status();
+        this.tiles[idx] = res;
+        this.drop(old);
+      }
       this.pending[idx] = [];
     }
     // 어느 타일에도 더는 쌓여 있지 않은 스윕은 놓는다

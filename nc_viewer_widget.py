@@ -210,10 +210,11 @@ ARC_PLANE_AXES = {
     "LATHE_G17": (2, 1, 0, "i", "j"),
     "LATHE_G19": (1, 0, 2, "j", "k"),
 }
-ARC_CHORD_TOLERANCE_MM = 0.05
+# v3.0.2: 밀링 원호도 선반(v3.0.0)과 같이 솔리드 엔진의 형상 오차 0.005 mm로 나눈다(전에는 0.05).
+ARC_CHORD_TOLERANCE_MM = 0.005
 ARC_MIN_SEGMENTS = 6
-ARC_MAX_SEGMENTS = 720
-# v3.0.0: 선반 경로(원호 · C축 회전 절삭)는 솔리드 엔진의 형상 오차와 같은 0.005 mm로 나눈다. 밀링은 그대로다.
+ARC_MAX_SEGMENTS = 2880           # 온원 기준 반경 약 8,400 mm까지 0.005 mm를 지킨다
+# v3.0.0: 선반 경로(원호 · C축 회전 절삭)의 현 오차.
 LATHE_CHORD_TOLERANCE_MM = 0.005
 
 

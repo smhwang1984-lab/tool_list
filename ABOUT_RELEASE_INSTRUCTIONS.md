@@ -47,7 +47,20 @@ Last updated: 2026-11-05 (NC_Tool_List v2.3.0 — 로컬 v2.2.9(STOCK SIZE)와 G
 
 ## Version history
 
-### 2026-12-26 (latest, 데스크톱 v3.0.1 / 안드로이드 v2.4.1)
+### 2026-12-26 (latest, 데스크톱 v3.0.2 / 안드로이드 v2.4.2)
+
+- Version: 데스크톱 3.0.1 → 3.0.2, 안드로이드 2.4.1 → 2.4.2.
+- Summary: 사용자 요청 — 밀링 원호(G02/G03) 분할 오차도 선반과 같은 0.005 mm로.
+  - 현 오차 0.05 → 0.005 mm(`ARC_CHORD_TOLERANCE_MM`), 온원 분할 상한 720 → 2880(반경 약 8,400 mm까지 0.005 mm를 지킨다). 원호의 선분 수는 약 3.2배가 된다.
+  - 밀링 초고정밀(솔리드) 엔진이 스윕을 한꺼번에 빼지 않고 하나씩 뺀다. 비교한 구간에서 부피는 같고 데스크톱 2~5배 빠르다(zmap3_ramp 32.3 → 6.6초). 안드로이드(PC Node)는 같은 파일에서 옛 방식이 27초에 48/420 선분, 새 방식이 24초에 420 선분 전부.
+- Open source: 변경 없음.
+- 시험: 데스크톱 `test_milling_arcs_stay_within_5_microns_of_the_true_circle`, 안드로이드 `millArc.test.ts` 추가. 밀링 골든 재추출. `test_real_shader_close_to_golden`은 동률 칸을 개수 비율(2%) 대신 공구 경계까지의 거리(1e-4 mm 안)로 본다(차이 칸은 모두 2.1e-5 mm 안).
+- 확인: 안드로이드 457개 통과. 데스크톱은 파일 연결 1건(이전과 같음)과 `test_handoff_returns_false_when_no_instance_is_running` 1건 실패, 나머지 통과. `tools/ui_check7.mjs`는 PC가 배터리로 동작해 솔리드 대기 110초를 넘겼다. 대기를 230초로 늘리면 통과하고, v2.4.1도 같은 조건에서 시간이 같다(130초). **실제 휴대폰에서는 확인 전이다.** dist exe는 파일 버전만 확인했다.
+- Installer/package status: **설치본·APK 생성 완료.**
+  - `installer/NC_Tool_List_Setup_v3.0.2.exe` SHA-256 AC853F07167354A8ECADAD2A0CF44351E810230B57F7CBCEAE135A45A157E27D
+  - `tool_list_android/out/SumPath_v2.4.2.apk` SHA-256 2F2971D148E0C3DE00EC63E56595D279AA8FB302F0B1E828AF85607FD4AD98CE
+
+### 2026-12-26 (데스크톱 v3.0.1 / 안드로이드 v2.4.1)
 
 - Version: 데스크톱 3.0.0 → 3.0.1, 안드로이드 2.4.0 → 2.4.1.
 - Summary: 사용자 보고 — 안드로이드에서 재생 중 형상과 즉시 보기가 안 나옴, 데스크톱에 3/4·1/2·원통 보기 버튼이 없음.

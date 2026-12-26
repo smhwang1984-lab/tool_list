@@ -404,10 +404,14 @@ class MeshStock:
             return
 
         def work(idx):
-            sel = self._pending[idx]
-            res = _mf.Manifold.batch_boolean([self.tiles[idx]] + sel, _mf.OpType.Subtract)
-            res.status()
-            return idx, res
+            # v3.0.2: 스윕을 하나씩 뺀다. 한꺼번에 넘기면 서로 겹친 스윕끼리의 합집합을 먼저 만들어 2~5배 느리다(결과 부피는 같다).
+            cur = self.tiles[idx]
+            for man in self._pending[idx]:
+                if cur.is_empty():
+                    break
+                cur = cur - man
+                cur.status()
+            return idx, cur
 
         pool = self._pool_get() if len(which) > 1 else None
         results = list(pool.map(work, which)) if pool is not None else [work(i) for i in which]

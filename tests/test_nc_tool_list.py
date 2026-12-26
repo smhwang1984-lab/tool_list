@@ -797,6 +797,31 @@ G00 X10 Y0 Z0
         self.assertTrue((g02_mid_y > 0) != (g03_mid_y > 0))
 
     @unittest.skipIf(app.QT_IMPORT_ERROR is not None, 'viewer dependencies are not available')
+    def test_milling_arcs_stay_within_5_microns_of_the_true_circle(self):
+        """v3.0.2: 밀링 원호의 현 오차 0.005 mm — 작은 R부터 큰 온원까지, 평면 G17/G18/G19 모두."""
+        qapp = app.QApplication.instance() or app.QApplication([])
+        from nc_viewer_widget import NCViewerWidget
+        viewer = NCViewerWidget()
+        viewer._save_machine_specs = lambda: None
+        viewer.set_machine_type('3축 MCT (X Y Z)')
+        try:
+            for plane, (u, v), offset in (('G17', (0, 1), 'I'), ('G18', (2, 0), 'K'), ('G19', (1, 2), 'J')):
+                for radius in (0.5, 10.0, 50.0, 1000.0):
+                    axis = 'XYZ'[u]
+                    source = 'M6T1\nG43\nG00 X0 Y0 Z0\n%s\nG01 %s%s F500\nG03 %s%s %s-%s\n' % (
+                        plane, axis, radius, axis, radius, offset, radius)
+                    viewer.last_render_signature = None
+                    self.assertTrue(viewer.set_source_text(source, {'T01': 'BALL EM'}))
+                    nodes = [n['pt'] for n in viewer.tool_paths['P001_T01'] if n['type'] == 'G03']
+                    pts = [[radius if k == u else 0.0 for k in range(3)]] + nodes
+                    worst = max(radius - math.hypot((a[u] + b[u]) / 2, (a[v] + b[v]) / 2) for a, b in zip(pts, pts[1:]))
+                    self.assertLessEqual(worst, 0.005 + 1e-9, (plane, radius))
+                    self.assertGreater(worst, 0.001 if radius >= 10 else 0.0, (plane, radius))      # 쓸데없이 잘게 나누지 않는다
+        finally:
+            viewer.deleteLater()
+            qapp.processEvents()
+
+    @unittest.skipIf(app.QT_IMPORT_ERROR is not None, 'viewer dependencies are not available')
     def test_short_arc_is_not_collapsed_into_a_straight_line(self):
         qapp = app.QApplication.instance() or app.QApplication([])
         from nc_viewer_widget import NCViewerWidget
