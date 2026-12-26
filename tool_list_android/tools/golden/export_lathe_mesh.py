@@ -68,7 +68,15 @@ def main(argv):
             verts, faces = stock.display_mesh(section=section)[:2]
             tri = np.asarray(verts, dtype=np.float64)[faces]
             area[section] = float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum() / 2)
-        meta = {'file': name, 'line_count': MAX_LINES, 'engine': viewer.sim_engine, 'spec': SPEC, 'segments': total, 'cut_segments': cut,
+        # v3.1.0: 오차 0.01 / 0.1 mm도 두 앱이 같은 부피인지 본다
+        tol_volume = {}
+        for tol in (0.01, 0.1):
+            other = nc_lathe_mesh.LatheMeshStock(nc_lathe_sim.LatheStockSpec(**SPEC).bounds(), turnmill=viewer.sim_engine == 'lathe3d', tol=tol)
+            other.cut_batch(seg['p0'], seg['p1'], viewer._sim_tools, seg['slot'], seg['rapid'], seg['color'], src_lines=seg['src'],
+                            seqs=seg['seq1'], thread_pitch=seg['thread_pitch'], thread_height=seg['thread_height'],
+                            mill=seg.get('mill'), axes0=seg.get('axis0'), axes1=seg.get('axis1'))
+            tol_volume[str(tol)] = other.volume()
+        meta = {'file': name, 'tol_volume': tol_volume, 'line_count': MAX_LINES, 'engine': viewer.sim_engine, 'spec': SPEC, 'segments': total, 'cut_segments': cut,
                 'n_theta': stock.n_theta, 'volume': stock.volume(), 'thread_cut_count': int(stock.thread_cut_count),
                 'rapid_warnings': [[int(a), int(b)] for a, b in stock.rapid_cut_warnings], 'display_area': area}
         (OUT / (Path(name).stem + '.json')).write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')

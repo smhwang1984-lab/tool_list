@@ -1,9 +1,10 @@
-// 선반 초고정밀(솔리드, v2.4.0): 해상도 고르기 → 계산 → 단면 보기 → STL 저장. 사용: npm run build 뒤 node tools/ui_check7.mjs <캡처폴더> [NC 파일]
+// 선반 초고정밀(솔리드, v2.4.0): 해상도 고르기 → 계산 → 단면 보기 → STL 저장. 사용: npm run build 뒤 node tools/ui_check7.mjs <캡처폴더> [NC 파일] [해상도 키]
 import { chromium } from 'playwright-core';
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync } from 'node:fs';
 const out = process.argv[2] ?? 'shots';
 const nc = process.argv[3] ?? 'tests/fixtures/O4812.nc';
+const key = process.argv[4] ?? 'mesh:ultra';
 mkdirSync(out, { recursive: true });
 const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', 'preview', '--port', '4187', '--strictPort'], { stdio: 'ignore' });
 let bad = 0;
@@ -20,7 +21,7 @@ try {
     const W = window.Worker;
     window.__m = [];
     window.Worker = class extends W {
-      constructor(...a) { super(...a); this.addEventListener('message', (e) => { if (e.data?.t === 'mesh') window.__m.push({ cut: e.data.status.cutSegments, solid: e.data.status.mesh }); }); }
+      constructor(...a) { super(...a); this.__k = window.__k = (window.__k ?? 0) + 1; this.addEventListener('message', (e) => { if (e.data?.t === 'mesh') window.__m.push({ cut: e.data.status.cutSegments, solid: e.data.status.mesh, worker: this.__k }); }); }
     };
   });
   await page.goto('http://localhost:4187/');
@@ -36,9 +37,9 @@ try {
   const open = () => page.locator('.tool-btn:has(span:text-is("소재"))').click();
   await open();
   const sel = page.locator('dialog select:has(optgroup)');
-  check('해상도 묶음 두 개', JSON.stringify(await sel.locator('optgroup').evaluateAll((g) => g.map((x) => [x.label, x.children.length]))) === '[["기본 엔진 · CPU",5],["초고정밀 엔진 · 솔리드",1]]');
+  check('해상도 묶음 두 개', JSON.stringify(await sel.locator('optgroup').evaluateAll((g) => g.map((x) => [x.label, x.children.length]))) === '[["기본 엔진 · CPU",5],["초고정밀 엔진 · 솔리드",3]]');
   await page.click('dialog button:has-text("툴패스 범위에 맞추기")');
-  await sel.selectOption('mesh:ultra');
+  await sel.selectOption(key);
   await page.screenshot({ path: `${out}/lathe_dialog.png` });
   await page.click('dialog .dlg-foot button:has-text("적용")');
   await page.locator('.tool-btn:has(span:text-is("소재"))').click();
@@ -61,8 +62,8 @@ try {
   await page.waitForFunction((n) => window.__m.some((x) => x.cut === n), total, { timeout: 30000 }).then(
     () => console.log(`즉시 보기 첫 형상 ${((Date.now() - t0) / 1000).toFixed(1)}초`), () => check('재생 중 즉시 보기', false));
   await page.screenshot({ path: `${out}/lathe_instant.png` });
-  // 솔리드가 끝까지 깎은 형상을 보낼 때까지 기다린다
-  await page.waitForFunction((n) => window.__m.some((x) => x.solid && x.cut === n), total, { timeout: 110000 });
+  // 솔리드를 나눠 맡은 모든 스레드가 끝까지 깎은 형상을 보낼 때까지 기다린다
+  await page.waitForFunction((n) => { const w = (f) => new Set(window.__m.filter(f).map((x) => x.worker)).size; return w((x) => x.solid && x.cut === n) >= Math.max(1, Math.min(4, navigator.hardwareConcurrency - 2)); }, total, { timeout: 110000 });
   console.log(`계산 ${((Date.now() - t0) / 1000).toFixed(1)}초`);
   await page.waitForTimeout(500);
   await page.screenshot({ path: `${out}/lathe_solid.png` });
@@ -81,7 +82,7 @@ try {
   console.log(`STL 삼각형 ${n}개, 부피 ${volume.toFixed(1)} mm³`);
   check('STL 부피', n > 100 && volume > 0 && buf.length === 84 + n * 50, `${n} ${volume}`);
   await open();
-  check('고른 해상도가 남는다', (await sel.inputValue()) === 'mesh:ultra');
+  check('고른 해상도가 남는다', (await sel.inputValue()) === key);
 } finally {
   await browser?.close();
   server.kill();

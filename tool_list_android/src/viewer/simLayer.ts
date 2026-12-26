@@ -5,6 +5,7 @@ import type { SimProgram } from '../sim/segments';
 import type { Bounds } from '../sim/stock';
 import type { LatheBounds, SectionMode } from '../sim/latheStock';
 import type { LatheProgram } from '../sim/latheSegments';
+import { MILL_RAPID_MIN_VOLUME, sameSeam, type SeamWall } from '../sim/latheMeshStock';
 import { SimEngine, type EngineStatus, type GpuStockLike, type InMsg, type MeshData, type OutMsg, type SimSource } from '../sim/simEngine';
 import { writeStlBinary } from '../sim/stl';
 import { clipZoomBounds, ZOOM_CELLS, ZOOM_CPU_CELLS, type ZoomRegion } from '../sim/zoomRegion';
@@ -79,6 +80,61 @@ const BEHIND_MS = 500;
 
 const EMPTY: EngineStatus = { hasStock: false, busy: false, cells: 0, nx: 0, ny: 0, nz: 1, resolution: 0, cutSegments: 0, rapidLines: [], gpu: false, gpuFallback: '', mesh: false, meshTris: 0, meshError: '', ack: 0, fresh: false };
 
+/** 초고정밀(솔리드)을 나눠 계산할 스레드 수. 화면·미리 보기 몫을 남기고 많아야 4개(스레드마다 메모리를 따로 쓴다) */
+function defaultParts(): number {
+  if (typeof Worker === 'undefined' || typeof navigator === 'undefined') return 1;
+  const memory = (navigator as { deviceMemory?: number }).deviceMemory ?? 8;
+  return Math.max(1, Math.min(memory <= 3 ? 2 : 4, (navigator.hardwareConcurrency || 4) - 2));
+}
+
+/** 나눠 계산한 스레드들의 상태를 하나로 — 모두 끝나야 끝난 것이다 */
+export function mergeStatus(list: readonly EngineStatus[]): EngineStatus {
+  const first = list[0]!;
+  if (list.length === 1) return first;
+  const sum = (f: (s: EngineStatus) => number): number => list.reduce((n, s) => n + f(s), 0);
+  const lines = new Set(list.flatMap((s) => s.rapidLines));
+  const hits = new Map<string, number>();
+  for (const s of list) for (const [key, h] of s.rapidHits ?? []) {
+    const v = (hits.get(key) ?? 0) + h.v;
+    hits.set(key, v);
+    if (v > MILL_RAPID_MIN_VOLUME) for (const l of h.src) lines.add(l);
+  }
+  return {
+    ...first, busy: list.some((s) => s.busy), cells: sum((s) => s.cells), meshTris: sum((s) => s.meshTris), mesh: list.every((s) => s.mesh),
+    cutSegments: Math.min(...list.map((s) => s.cutSegments)), ack: Math.min(...list.map((s) => s.ack)),
+    fresh: list.every((s) => s.fresh && s.section === first.section), rapidLines: [...lines].sort((a, b) => a - b),
+  };
+}
+
+/** 나눠 계산한 메쉬를 하나로. 스레드끼리 맞닿은 면은 양쪽이 같으면 안쪽이라 버리고, 다르면 드러난 면이라 이웃의 공구 색으로 그린다 */
+export function mergeMeshes(list: readonly MeshData[]): MeshData {
+  if (list.length === 1) return list[0]!;
+  const sides = new Map<string, SeamWall[]>();
+  for (const m of list) for (const w of m.walls ?? []) sides.set(w.key, [...(sides.get(w.key) ?? []), w]);
+  const extra: { w: SeamWall; rgb: readonly [number, number, number] }[] = [];
+  for (const [a, b] of sides.values()) {
+    if (!a || !b || sameSeam(a.moments, b.moments)) continue;
+    extra.push({ w: a, rgb: b.milled }, { w: b, rgb: a.milled });
+  }
+  const total = (f: (m: MeshData) => number): number => list.reduce((n, m) => n + f(m), 0);
+  const wallPos = extra.reduce((n, x) => n + x.w.positions.length, 0);
+  const positions = new Float32Array(total((m) => m.positions.length) + wallPos), colors = new Float32Array(positions.length);
+  const indices = new Uint32Array(total((m) => m.indices.length) + wallPos / 3), edges = new Float32Array(total((m) => m.edges.length));
+  let p = 0, k = 0, e = 0;
+  for (const m of list) {
+    positions.set(m.positions, p); colors.set(m.colors, p); edges.set(m.edges, e);
+    for (let i = 0; i < m.indices.length; i++) indices[k++] = m.indices[i]! + p / 3;
+    p += m.positions.length; e += m.edges.length;
+  }
+  for (const { w, rgb } of extra) {
+    positions.set(w.positions, p);
+    for (let i = 0; i < w.positions.length; i++) colors[p + i] = rgb[i % 3]! * w.shade;
+    for (let i = 0; i < w.positions.length / 3; i++) indices[k++] = p / 3 + i;
+    p += w.positions.length;
+  }
+  return { positions, colors, indices, edges };
+}
+
 /** 소재 범위가 지금 프로그램 종류에 맞아 소재를 만들 수 있나 (SimEngine.makeStock 의 null 조건과 같다) */
 function canMake(program: SimProgram | LatheProgram | null, bounds: Bounds | LatheBounds | null): boolean {
   if (!bounds) return false;
@@ -95,7 +151,7 @@ function colorCountOf(program: SimProgram | LatheProgram | null): number {
   return Math.min(max + 1, 4096);
 }
 
-export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onProgress: SimProgress = () => {}, renderer: THREE.WebGLRenderer | null = null): SimLayer {
+export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onProgress: SimProgress = () => {}, renderer: THREE.WebGLRenderer | null = null, maxParts = defaultParts()): SimLayer {
   const group = new THREE.Group();
   group.renderOrder = -1;
   parent.add(group);
@@ -159,14 +215,62 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
   const solidWait = new Map<number, (m: { positions: Float32Array | null; indices: Uint32Array | null }) => void>();
   let solidId = 0;
 
-  const onMessage = (m: OutMsg, from: 'cpu' | 'gpu'): void => {
+  // 솔리드는 조각끼리 서로 상관없으므로 여러 계산 스레드가 조각을 나눠 맡는다(v2.5.0). 0번은 늘 있는 계산 스레드다.
+  let partStatus: EngineStatus[] = [EMPTY];
+  let partMesh: (MeshData | null)[] = [null];
+  let partPct: number[] = [0];
+  let partsChanged = false;
+  let helpers: { send: (m: InMsg) => void; stop: () => void }[] = [];
+  let partError = '';
+  /** pct 2 = 그 스레드가 끝났다 */
+  const onPartProgress = (k: number, pct: number): void => {
+    partPct[k] = pct;
+    const least = Math.min(...partPct);
+    onProgress(least < 2, Math.min(1, least), previewOn);
+  };
+  const setParts = (n: number): void => {
+    for (const h of helpers) h.stop();
+    helpers = [];
+    partStatus = Array.from({ length: n }, () => EMPTY);
+    partMesh = Array.from({ length: n }, () => null);
+    partPct = Array.from({ length: n }, () => 0);
+    partsChanged = false;
+    for (let k = 1; k < n; k++) {
+      const h = spawn((m) => { if (helpers.includes(h)) onMessage(m, 'cpu', k); }, (why) => giveUpParts(why));
+      helpers.push(h);
+      h.send({ t: 'live', on: live });
+      if (sectionMode) h.send({ t: 'section', m: sectionMode });
+      if (lastSource) h.send({ t: 'program', source: lastSource });
+    }
+  };
+  /** 나눠 계산하던 스레드 하나가 실패했다(메모리 부족 등) — 기본 엔진 하나로 이어 간다 */
+  const giveUpParts = (why: string): void => {
+    if (!helpers.length) return;
+    setParts(1);
+    remote = EMPTY; solidData = null;
+    partError = why;
+    sendCpu({ t: 'stock', bounds, resolution: null, enabled });
+    onChange();
+  };
+
+  const onMessage = (m: OutMsg, from: 'cpu' | 'gpu', k = 0): void => {
     heardAt = performance.now();
     if (m.t === 'solid') { solidWait.get(m.id)?.(m); solidWait.delete(m.id); return; }
+    if (k >= partStatus.length) return;
     if ((from === 'gpu') !== useGpu) return;      // 지금 쓰지 않는 엔진의 늦은 메시지는 버린다
-    if (m.t === 'progress') { onProgress(m.busy, m.pct, previewOn); return; }
-    remote = m.status;
+    if (m.t === 'progress') { onPartProgress(k, m.busy ? m.pct : 2); return; }
+    if (partError && m.status.mesh) return;       // 그만둔 솔리드 계산의 늦은 조각
+    partStatus[k] = m.status;
+    if (partStatus.length > 1 && m.status.meshError) { giveUpParts(m.status.meshError); return; }
+    remote = mergeStatus(partStatus);
     if (previewOn) {
-      if (m.t === 'mesh') solidData = m.mesh;
+      if (m.t === 'mesh') { partMesh[k] = m.mesh; partsChanged = true; }
+      // 여러 스레드가 모두 같은 목표·같은 단면까지 끝냈을 때만 합친다
+      if (partsChanged && (partStatus.length === 1 || (remote.ack === sentId && remote.fresh))) {
+        const all = partMesh.filter((x): x is MeshData => !!x);
+        solidData = all.length === partStatus.length ? mergeMeshes(all) : null;
+        partsChanged = false;
+      }
       pick();
       onChange();
       return;
@@ -230,11 +334,14 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
   let crashed = '';
 
   // Worker 로 계산한다. 못 만들면(오래된 WebView 등) 같은 엔진을 메인 스레드에서 돌린다.
-  function spawn(on: (m: OutMsg) => void): { send: (m: InMsg) => void; stop: () => void } {
+  function spawn(on: (m: OutMsg) => void, failed?: (why: string) => void): { send: (m: InMsg) => void; stop: () => void } {
     try {
       const worker = new Worker(new URL('../sim/simWorker.ts', import.meta.url), { type: 'module' });
       worker.onmessage = (e: MessageEvent<OutMsg>) => on(e.data);
-      worker.onerror = (e) => { crashed = `가공 형상 계산 스레드 오류: ${e.message || '알 수 없음'}`; onChange(); };
+      worker.onerror = (e) => {
+        const why = `가공 형상 계산 스레드 오류: ${e.message || '알 수 없음'}`;
+        if (failed) failed(why); else { crashed = why; onChange(); }
+      };
       return { send: (m) => worker.postMessage(m), stop: () => worker.terminate() };
     } catch {
       const engine = new SimEngine(on);
@@ -254,8 +361,10 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
     }
     return gpuEngine;
   };
-  /** 지금 쓰는 엔진으로 보낸다 */
-  const send = (m: InMsg): void => { if (useGpu) ensureGpuEngine().handle(m); else sendCpu(m); };
+  /** 지금 쓰는 엔진(나눠 계산 중이면 모든 스레드)으로 보낸다 */
+  const send = (m: InMsg): void => { if (useGpu) ensureGpuEngine().handle(m); else { sendCpu(m); for (const h of helpers) h.send(m); } };
+  /** 선삭만 있는 프로그램은 단면 계산이라 나눌 것이 없다 */
+  const wantParts = (): number => (program?.engine === 'lathe' ? 1 : Math.max(1, maxParts));
 
   let req: { bounds: Bounds | LatheBounds | null; resolution: SimResolution; on: boolean } | null = null;
   let zoomed = false;
@@ -274,14 +383,21 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       useGpu = wantGpu;
     }
     const cpuRes = typeof resolution === 'object' ? null : resolution;
-    crashed = '';
+    crashed = ''; partError = '';
     endPreview();
+    const n = wantMesh && canMake(program, b) ? wantParts() : 1;
+    setParts(n);
     if (wantMesh && canMake(program, b)) {
       const go = startPreview();
       previewOn = true;
       go({ t: 'stock', bounds: b, resolution: null, enabled: on, preview: true });
     }
-    send({ t: 'stock', bounds: b, resolution: cpuRes, enabled: on, mesh: wantMesh, gpu: wantGpu ? { cells: (resolution as { gpu: number | null }).gpu, zoom, max: !zoom && !!(resolution as { max?: boolean }).max } : null });
+    if (wantMesh) {
+      const mesh = (resolution as { mesh: number }).mesh;
+      [sendCpu, ...helpers.map((h) => h.send)].forEach((to, i) => to({ t: 'stock', bounds: b, resolution: null, enabled: on, mesh, part: { i, n }, quiet: previewOn }));
+      return;
+    }
+    send({ t: 'stock', bounds: b, resolution: cpuRes, enabled: on, gpu: wantGpu ? { cells: (resolution as { gpu: number | null }).gpu, zoom, max: !zoom && !!(resolution as { max?: boolean }).max } : null });
   };
 
   return {
@@ -289,9 +405,16 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       program = p;
       lastSource = source;
       if (bounds && !canMake(program, bounds)) enabled = false;
-      sendCpu({ t: 'program', source });          // 두 엔진 모두 같은 프로그램을 가진다(엔진을 바꿔도 다시 보낼 필요가 없게)
+      sendCpu({ t: 'program', source });
+      for (const h of helpers) h.send({ t: 'program', source });          // 두 엔진 모두 같은 프로그램을 가진다(엔진을 바꿔도 다시 보낼 필요가 없게)
       gpuEngine?.handle({ t: 'program', source });
       if (previewOn) { solidData = null; previewData = null; behindSince = 0; sendPreview?.({ t: 'program', source }); }
+      // 턴밀이 생기거나 없어지면 스레드 수가 달라진다 — 같은 소재로 다시 시작한다
+      if (previewOn && req && !partError && canMake(program, bounds) && wantParts() !== partStatus.length) {
+        applyStock(bounds, req.resolution, enabled, false);
+        const m: InMsg = { t: 'target', seq: lastSeq, show: false, id: ++sentId };
+        send(m); sendPreview?.(m);
+      }
     },
     setStock(b, resolution, on) {
       req = { bounds: b, resolution, on };
@@ -323,11 +446,12 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       if (previewOn) { sendPreview?.({ t: 'enabled', on }); pick(); }
       onChange();
     },
-    setLive(on) { live = on; sendCpu({ t: 'live', on }); gpuEngine?.handle({ t: 'live', on }); sendPreview?.({ t: 'live', on }); },
-    setSection(m) { sectionMode = m; sendPreview?.({ t: 'section', m }); sendCpu({ t: 'section', m }); gpuEngine?.handle({ t: 'section', m }); },
+    setLive(on) { live = on; sendCpu({ t: 'live', on }); for (const h of helpers) h.send({ t: 'live', on }); gpuEngine?.handle({ t: 'live', on }); sendPreview?.({ t: 'live', on }); },
+    setSection(m) { sectionMode = m; sendPreview?.({ t: 'section', m }); sendCpu({ t: 'section', m }); for (const h of helpers) h.send({ t: 'section', m }); gpuEngine?.handle({ t: 'section', m }); },
     setTarget(seq, show = false) {
       const m: InMsg = { t: 'target', seq, show, id: ++sentId };
       if (seq !== lastSeq) { lastSeq = seq; targetAt = performance.now(); }
+      if (show) partPct = partPct.map(() => 0);
       send(m);
       if (previewOn) { sendPreview?.(m); pick(); }
     },
@@ -337,7 +461,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       const engine = (program?.engine ?? 'zmap') as SimStatus['engine'];
       return {
         enabled, live, busy: remote.busy || (previewOn && remote.ack !== sentId), cells: remote.cells, nx: remote.nx, ny: remote.ny, nz: remote.nz, engine,
-        resolution: remote.resolution, gpu: remote.gpu, gpuFallback: remote.gpuFallback, mesh: remote.mesh, meshTris: remote.meshTris, meshError: remote.meshError || crashed, zoom: zoomed, cutSegments: remote.cutSegments, totalSegments: program?.seg.count ?? 0,
+        resolution: remote.resolution, gpu: remote.gpu, gpuFallback: remote.gpuFallback, mesh: remote.mesh, meshTris: remote.meshTris, meshError: remote.meshError || partError || crashed, zoom: zoomed, cutSegments: remote.cutSegments, totalSegments: program?.seg.count ?? 0,
         tilted: program?.tilted ?? 0, excluded: program?.excluded ?? [], noToolMoves: program?.noToolMoves ?? 0,
         rapidLines: remote.rapidLines, hasStock: canMake(program, bounds),
       };
@@ -363,8 +487,11 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       if (!mesh || !enabled) return null;
       if (remote.mesh && (program?.engine === 'lathe' || program?.engine === 'lathe3d')) {
         // 화면 메쉬는 단면을 잘라 낸 것이라 계산 스레드에 닫힌 전체 형상을 따로 받는다
-        const id = ++solidId;
-        const s = await new Promise<{ positions: Float32Array | null; indices: Uint32Array | null }>((r) => { solidWait.set(id, r); send({ t: 'solid', id }); });
+        type Solid = { positions: Float32Array | null; indices: Uint32Array | null };
+        const ask = (to: (m: InMsg) => void, others?: { positions: Float32Array; indices: Uint32Array }[]): Promise<Solid> =>
+          new Promise((r) => { const id = ++solidId; solidWait.set(id, r); to({ t: 'solid', id, others }); });
+        const rest = await Promise.all(helpers.map((h) => ask(h.send)));
+        const s = await ask(sendCpu, rest.flatMap((o) => (o.positions && o.indices ? [{ positions: o.positions, indices: o.indices }] : [])));
         return s.positions?.length && s.indices ? writeStlBinary(s.positions, s.indices) : null;
       }
       const pos = mesh.geometry.getAttribute('position');
@@ -372,6 +499,6 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       if (!idx) return null;
       return writeStlBinary(pos.array as Float32Array, idx.array as Uint32Array);
     },
-    dispose() { endPreview(); terminate(); gpuEngine?.release(); surface?.dispose(); disposeMesh(); parent.remove(group); },
+    dispose() { endPreview(); setParts(1); terminate(); gpuEngine?.release(); surface?.dispose(); disposeMesh(); parent.remove(group); },
   };
 }

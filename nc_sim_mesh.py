@@ -6,7 +6,7 @@ display_mesh / to_mesh / rapid_cut_warnings ...)만 지켜서 뷰어가 엔진�
 
 방식 — 격자(셀) 없이 **솔리드(B-rep 삼각형 메쉬) 불리언**으로 깎는다. 상용 CAM 검증 프로그램처럼
 결과 형상의 정밀도가 셀 크기에 묶이지 않는다. 오차는 공구 회전체를 다각형으로 나눌 때의 현 오차
-(MESH_CHORD_TOL, 기본 0.005 mm)뿐이다.
+(기본 MESH_CHORD_TOL 0.005 mm)뿐이다. v3.1.0부터 0.01 / 0.1 mm도 고를 수 있다(ENGINE_TOLS, 방식은 같다).
   1) 공구(회전체, 팁 = 원점, 축 = +Z)를 현 오차 안의 볼록 다면체로 만든다(ToolSolid).
   2) 볼록 다면체가 직선으로 움직이며 쓸고 간 부피(스윕)는 정확히 민코프스키 합 P ⊕ [0, d]이다.
      앞을 보는 면은 끝점으로, 뒤를 보는 면은 시작점에 두고, 두 무리의 경계(실루엣) 모서리를 d 방향으로
@@ -40,6 +40,9 @@ except Exception as _exc:  # noqa: BLE001 - 배포본에 없으면 이 엔진만
 
 ENGINE_KEY = 'mesh:ultra'
 MESH_CHORD_TOL = 0.005          # 공구 회전체를 다각형으로 나눌 때 허용하는 현 오차(mm). 상용 CAM 검증 기본값(0.0127)보다 작다
+# v3.1.0: 저장 키 → 형상 오차(mm). 오차를 크게 잡으면 공구 다면체의 면 수와 스윕 수가 줄어 빨리 끝난다.
+ENGINE_TOLS = {ENGINE_KEY: MESH_CHORD_TOL, 'mesh:0.01': 0.01, 'mesh:0.1': 0.1}
+PATH_ARC_TOL = 0.005            # 툴패스가 원호를 나눌 때 이미 쓴 현 오차 — 경로를 줄일 때는 남은 만큼(오차 - 이 값)만 쓴다
 MESH_MIN_SEGMENTS = 24          # 원 둘레 최소/최대 분할 수
 MESH_MAX_SEGMENTS = 160
 MESH_CHUNK_SEGMENTS = 192       # 취소·진행 확인 단위(선분 묶음 수)
@@ -53,6 +56,7 @@ MESH_RAPID_EPS = 1e-6           # 급속 이동이 이 부피(mm³)보다 많이
 MESH_LIGHT = (0.35, -0.45, 0.82)
 MESH_SHADE_MIN = 0.62           # 화면 색의 가장 어두운 비율(면 법선과 빛이 직각일 때)
 _COLLINEAR_EPS = 1e-9
+THIN_MAX = 64                   # 경로를 줄일 때 한 번에 합치는 묶음 수의 상한
 
 
 def mesh_engine_available():
@@ -62,6 +66,21 @@ def mesh_engine_available():
 
 def unavailable_reason():
     return '' if _mf is not None else 'manifold3d 모듈이 없습니다 (%s)' % (IMPORT_ERROR,)
+
+
+def engine_tolerance(key):
+    """해상도 키의 형상 오차(mm). 솔리드 엔진 키가 아니면 None."""
+    return ENGINE_TOLS.get(key) if isinstance(key, str) else None
+
+
+def engine_key(tol):
+    """형상 오차(mm) → 해상도 키."""
+    return next((key for key, value in ENGINE_TOLS.items() if abs(value - tol) < 1e-12), ENGINE_KEY)
+
+
+def path_tolerance(tol):
+    """형상 오차 tol에서 경로를 줄일 때 허용하는 벗어남(mm). 0.005 mm는 0 — 툴패스를 그대로 쓴다."""
+    return max(0.0, float(tol) - PATH_ARC_TOL)
 
 
 def circle_segments(radius, tol=MESH_CHORD_TOL):
@@ -234,6 +253,59 @@ def merge_collinear(P0, P1, keys):
     return groups
 
 
+def thin_path(P0, P1, groups, keys, tol, A0=None, A1=None, reach=0.0):
+    """merge_collinear가 만든 묶음 중 이어진 것끼리, 사이 점이 한 직선에서 tol 안에 있으면 더 합친다.
+    keys가 음수인 선분(급속 등)은 합치지 않는다. 공구 축(A0/A1)이 있으면 사이 자세도 공구 끝에서 reach 떨어진
+    곳의 어긋남까지 더해 tol 안이어야 한다. tol이 0이면 그대로 돌려준다."""
+    if tol <= 0.0 or len(groups) < 2:
+        return groups
+    P0, P1, keys = P0.tolist(), P1.tolist(), np.asarray(keys).tolist()
+    if A0 is not None:
+        A0, A1 = A0.tolist(), A1.tolist()
+
+    def near(a, b):
+        return abs(a[0] - b[0]) <= 1e-9 and abs(a[1] - b[1]) <= 1e-9 and abs(a[2] - b[2]) <= 1e-9
+
+    def fits(first, last):
+        """groups[first..last]를 직선 하나로 바꿔도 되는가."""
+        s, e = groups[first][0], groups[last][1] - 1
+        a, b = P0[s], P1[e]
+        d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+        dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+        if dd < 1e-12:
+            return False
+        before = 0.0
+        for g in range(first, last):
+            m = groups[g][1] - 1
+            p = P1[m]
+            v = (p[0] - a[0], p[1] - a[1], p[2] - a[2])
+            t = (v[0] * d[0] + v[1] * d[1] + v[2] * d[2]) / dd
+            if t < before or t > 1.0:
+                return False                       # 되돌아가는 경로는 합치지 않는다
+            before = t
+            off = math.sqrt((v[0] - t * d[0]) ** 2 + (v[1] - t * d[1]) ** 2 + (v[2] - t * d[2]) ** 2)
+            if A0 is not None:
+                u, w, x = A0[s], A1[e], A1[m]
+                off += reach * math.sqrt(sum((u[k] + (w[k] - u[k]) * t - x[k]) ** 2 for k in range(3)))
+            if off > tol:
+                return False
+        return True
+
+    out = []
+    i, count = 0, len(groups)
+    while i < count:
+        j = i + 1
+        while (j < count and j - i < THIN_MAX and keys[groups[i][0]] >= 0
+               and keys[groups[j][0]] == keys[groups[i][0]]
+               and near(P0[groups[j][0]], P1[groups[j][0] - 1])
+               and (A0 is None or near(A0[groups[j][0]], A1[groups[j][0] - 1]))
+               and fits(i, j)):
+            j += 1
+        out.append((groups[i][0], groups[j - 1][1]))
+        i = j
+    return out
+
+
 class MeshStock:
     """초고정밀 소재 — Manifold 솔리드(타일별) + 면 색 표. ZMapStock과 같은 약속으로 뷰어에 끼운다."""
 
@@ -242,13 +314,14 @@ class MeshStock:
     is_voxel = False
     wants_axes = True            # 뷰어 작업이 경사면/5축 공구 축(axes0/axes1)을 넘겨 준다
 
-    def __init__(self, bounds, tall_tools=True):
+    def __init__(self, bounds, tall_tools=True, tol=MESH_CHORD_TOL):
         if _mf is None:
             raise RuntimeError(unavailable_reason())
         self.x0, self.x1 = (float(v) for v in bounds['X'])
         self.y0, self.y1 = (float(v) for v in bounds['Y'])
         self.zlo, self.ztop = (float(v) for v in bounds['Z'])
-        self.resolution = MESH_CHORD_TOL           # 정보 줄·호환용(셀이 아니라 현 오차)
+        self.tol = float(tol)
+        self.resolution = self.tol                 # 정보 줄·호환용(셀이 아니라 현 오차)
         self.tall_tools = bool(tall_tools)         # 3축: 공구 위쪽(생크)도 소재 윗면 위까지 깎는다(Z-map과 같게)
         self._tile_edges()
         self._solids = {}
@@ -342,7 +415,7 @@ class MeshStock:
         key = (id(tool), round(height, 6))
         solid = self._solids.get(key)
         if solid is None:
-            solid = ToolSolid(tool, height)
+            solid = ToolSolid(tool, height, self.tol)
             self._solids[key] = solid
         return solid
 
@@ -463,6 +536,10 @@ class MeshStock:
         # 합쳐도 되는지 가르는 값(공구·색·급속·수직·유효)을 정수 하나로
         keys = ((tool_idx + 1) * 65536 + (color + 1)) * 8 + rapid * 4 + vertical * 2 + valid
         groups = merge_collinear(P0, P1, keys) if total > 1 else [(0, 1)]
+        thin = path_tolerance(self.tol)
+        if thin > 0.0:
+            reach = max((float(t.cut_length) for t in tools if t is not None), default=0.0)
+            groups = thin_path(P0, P1, groups, np.where(rapid | ~valid, -1, keys), thin, axes0, axes1, reach)
 
         self._flush()
         done_mark = 0

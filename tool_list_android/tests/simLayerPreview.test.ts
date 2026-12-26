@@ -43,7 +43,7 @@ function layer(): { sim: ReturnType<typeof createSimLayer>; tris: () => number; 
   const sim = createSimLayer(parent, () => {});
   sim.setLive(true);
   sim.setProgram(buildLatheProgram(res, geometry), { kind: 'lathe', res, geometry });
-  sim.setStock(new LatheStockSpec(60, 80, 5).bounds(), { mesh: 'ultra' } as never, true);
+  sim.setStock(new LatheStockSpec(60, 80, 5).bounds(), { mesh: 0.005 }, true);
   const tris = (): number => {
     const g = parent.children[0]!, m = g.children.find((o) => (o as THREE.Mesh).isMesh) as THREE.Mesh | undefined;
     return g.visible && m ? m.geometry.getIndex()!.count / 3 : 0;

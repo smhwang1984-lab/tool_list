@@ -48,6 +48,21 @@ class LatheMeshTests(unittest.TestCase):
     def assert_close(self, value, expected, ratio):
         self.assertLessEqual(abs(value - expected), ratio * abs(expected), (value, expected))
 
+    def test_coarser_tolerance_turnmill_rotation(self):
+        # C축이 도는 홈: 오차 0.01 / 0.1 mm로 계산해도 부피 차이가 (벽·바닥 넓이 x 오차) 안이다
+        t = np.radians(np.linspace(0.0, 180.0, 181))
+        axes = np.column_stack([np.zeros(t.size), np.sin(t), np.cos(t)])
+        pts = axes * 16.0 + [-20.0, 0.0, 0.0]
+        n, base = t.size - 1, None
+        for tol in (0.005, 0.01, 0.1):
+            stock = LatheMeshStock(spec(), turnmill=True, tol=tol)
+            whole = stock.volume()
+            stock.cut_batch(pts[:-1], pts[1:], [mill_tool(diameter=6.0)], np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int),
+                            mill=np.ones(n, bool), axes0=axes[:-1], axes1=axes[1:])
+            removed = whole - stock.volume()
+            base = base or removed
+            self.assertLess(abs(removed - base), 2.0 * tol * (math.pi * 18 * 6 + 2 * math.pi * 18 * 4))
+
     def test_revolve_error_stays_within_tolerance(self):
         for radius in (5.0, 50.0, 102.5, 250.0):
             n = nc_lathe_mesh.revolve_segments(radius)

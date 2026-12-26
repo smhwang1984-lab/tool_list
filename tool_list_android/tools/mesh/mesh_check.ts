@@ -41,7 +41,7 @@ try {
     }
   };
   worker.postMessage({ t: 'program', source: { kind: 'mill', res, shapes } });
-  worker.postMessage({ t: 'stock', bounds, resolution: null, enabled: true, mesh: true });
+  worker.postMessage({ t: 'stock', bounds, resolution: null, enabled: true, mesh: 0.005 });
   worker.postMessage({ t: 'target', seq: 1e9, show: false, id: 1 });
 } catch (e) {
   out.error = String(e);

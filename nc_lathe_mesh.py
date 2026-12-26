@@ -66,12 +66,12 @@ def revolve_segments(radius, tol=MESH_CHORD_TOL):
     return int(math.ceil(n / 4.0) * 4)
 
 
-def solid_polygon(tool):
+def solid_polygon(tool, tol=MESH_CHORD_TOL):
     """솔리드 엔진이 쓸 선삭 단면 [z, r]. 중심 드릴·엔드밀은 공구 형상 매개변수로 정확히 만든다."""
     if tool.poly is None:
         return None
     if tool.mill_shape is not None:
-        profile = nc_sim_mesh.tool_profile(tool.mill_shape, float(tool.mill_shape.cut_length))
+        profile = nc_sim_mesh.tool_profile(tool.mill_shape, float(tool.mill_shape.cut_length), tol)
         pts = [(z, r) for r, z in profile] + [(profile[-1][1], 0.0)]
         return np.array(pts, dtype=np.float64)
     return tool.solid_poly
@@ -102,14 +102,15 @@ class LatheMeshStock:
     heavy = True
     engine_name = 'mesh'
 
-    def __init__(self, bounds, turnmill=False):
+    def __init__(self, bounds, turnmill=False, tol=MESH_CHORD_TOL):
         if _mf is None:
             raise RuntimeError(nc_sim_mesh.unavailable_reason())
         self.zlo, self.ztop = (float(v) for v in bounds['z'])
         self.r_min, self.r_max = (float(v) for v in bounds['r'])
         self.is_turnmill = bool(turnmill)
-        self.resolution = MESH_CHORD_TOL
-        self.n_theta = revolve_segments(self.r_max)
+        self.tol = float(tol)               # 형상 오차(mm) — v3.1.0부터 0.005 / 0.01 / 0.1
+        self.resolution = self.tol
+        self.n_theta = revolve_segments(self.r_max, self.tol)
         length = self.ztop - self.zlo
         slabs = max(1, min(SLAB_TARGET, int(length / SLAB_MIN_MM)))
         self.slab_z = np.linspace(self.zlo, self.ztop, slabs + 1)
@@ -265,7 +266,7 @@ class LatheMeshStock:
     def _poly_rz(self, tool):
         key = id(tool)
         if key not in self._polys:
-            poly = solid_polygon(tool)
+            poly = solid_polygon(tool, self.tol)
             self._polys[key] = (tool, None if poly is None else poly[:, ::-1].copy())
         return self._polys[key][1]
 
@@ -388,11 +389,11 @@ class LatheMeshStock:
 
         두 자세를 볼록 껍질로 이으면 평평한 공구가 바닥을 (공구 반경 x 각도 / 2)만큼 더 판다(Ø6, 3도에서 0.045 mm).
         가운데 자세로 옮기면 바닥 오차는 경로의 현 오차뿐이고, 옆 벽의 스캘럽은 (깊이 x 각도)² / (8 x 공구 반경)이라
-        그 값이 MESH_CHORD_TOL 이하가 되게 나눈다. 처음·끝 자세는 이어지는 회전이 없을 때만 더한다."""
+        그 값이 형상 오차(self.tol) 이하가 되게 나눈다. 처음·끝 자세는 이어지는 회전이 없을 때만 더한다."""
         angle = math.acos(float(np.clip(np.dot(a0, a1), -1.0, 1.0)))
         tip = min(float(np.hypot(p0[1], p0[2])), float(np.hypot(p1[1], p1[2])))
         depth = max(min(self.r_max - tip, solid.height), 1e-3)
-        limit = min(math.radians(MILL_ROTATE_MAX_DEG), math.sqrt(8.0 * solid.radius * MESH_CHORD_TOL) / depth)
+        limit = min(math.radians(MILL_ROTATE_MAX_DEG), math.sqrt(8.0 * solid.radius * self.tol) / depth)
         steps = max(1, int(math.ceil(angle / limit - 1e-9)))
         parts = [self._pose(solid, p0, p0, a0)] if open_start else []
         for k in range(steps):
@@ -407,7 +408,7 @@ class LatheMeshStock:
     def _solid_for(self, shape):
         key = id(shape)
         if key not in self._solids:
-            self._solids[key] = (shape, nc_sim_mesh.ToolSolid(shape, max(float(shape.cut_length), 1e-3)))
+            self._solids[key] = (shape, nc_sim_mesh.ToolSolid(shape, max(float(shape.cut_length), 1e-3), self.tol))
         return self._solids[key][1]
 
     def _overlap(self, man, hits):
@@ -426,7 +427,7 @@ class LatheMeshStock:
 
     def _mill(self, a, b, P0, P1, A0, A1, tools, tool_idx, rapid, color, warn, step):
         self._sync_tiles()
-        before = sum(t.volume() for t in self.tiles)
+        before = None if self.milled else sum(t.volume() for t in self.tiles)
         moving = np.abs(A0[a:b] - A1[a:b]).max(axis=1) > 1e-9
         # chained[i]: 바로 앞 선분과 같은 공구·색·급속으로 자세까지 이어진 회전 이동(그 사이의 자세를 따로 더할 필요가 없다)
         chained = np.zeros(b - a + 1, dtype=bool)
@@ -442,7 +443,16 @@ class LatheMeshStock:
         keys = (((tool_idx[a:b] + 1) * 65536 + color[a:b] + 1) * 2 + rapid[a:b]
                 + np.cumsum(turned).astype(np.int64) * (1 << 40))
         queued = 0
-        for s, e in nc_sim_mesh.merge_collinear(P0[a:b], P1[a:b], keys):
+        groups = nc_sim_mesh.merge_collinear(P0[a:b], P1[a:b], keys)
+        thin = nc_sim_mesh.path_tolerance(self.tol)
+        if thin > 0.0:
+            # 이어진 원호·회전 절삭을 형상 오차 안에서 더 긴 이동으로 합친다(급속은 그대로)
+            path_keys = ((tool_idx[a:b] + 1) * 65536 + color[a:b] + 1) * 2 + moving
+            shapes = [t.mill_shape for t in tools if t is not None and t.mill_shape is not None]
+            reach = min(self.r_max, max((float(t.cut_length) for t in shapes), default=0.0))
+            groups = nc_sim_mesh.thin_path(P0[a:b], P1[a:b], groups, np.where(rapid[a:b], -1, path_keys), thin,
+                                           A0[a:b], A1[a:b], reach)
+        for s, e in groups:
             s, e = a + s, a + e
             if not step(s):
                 return False
@@ -452,7 +462,8 @@ class LatheMeshStock:
                 continue
             solid = self._solid_for(tool.mill_shape)
             if moving[s - a]:
-                parts = self._rotate_parts(solid, P0[s], P1[s], A0[s], A1[s], not chained[s - a], not chained[s - a + 1])
+                parts = self._rotate_parts(solid, P0[s], P1[e - 1], A0[s], A1[e - 1],
+                                           not chained[s - a], not chained[e - a])
             else:
                 parts = [self._pose(solid, P0[s], P1[e - 1], A0[s])]
             if rapid[s]:
@@ -470,7 +481,7 @@ class LatheMeshStock:
                 self._flush_mill()              # 꽉 찬 조각만 빼면 병렬로 나눌 일이 적다 — 모두 함께 비운다
                 queued = 0
         self._flush_mill()
-        if sum(t.volume() for t in self.tiles) < before - MESH_RAPID_EPS:
+        if before is not None and sum(t.volume() for t in self.tiles) < before - MESH_RAPID_EPS:
             self.milled = True
         return True
 
@@ -583,7 +594,7 @@ class LatheMeshStock:
         rs, zs = r[order], z[order]
         best = np.full(r.shape[0], np.inf)
         found = np.full(r.shape[0], UNCUT_COLOR, dtype=np.int64)
-        tol = 4.0 * MESH_CHORD_TOL
+        tol = 4.0 * self.tol
         for (r1, z1, r2, z2), cid in zip(edges, colors):
             i0 = int(np.searchsorted(zs, min(z1, z2) - tol))
             i1 = int(np.searchsorted(zs, max(z1, z2) + tol))

@@ -31,6 +31,55 @@ class MeshEngineTests(unittest.TestCase):
             if n < nm.MESH_MAX_SEGMENTS:
                 self.assertLessEqual(r * (1 - math.cos(math.pi / n)), nm.MESH_CHORD_TOL + 1e-12)
 
+    def test_tolerance_options(self):
+        self.assertEqual(nm.ENGINE_TOLS, {'mesh:ultra': 0.005, 'mesh:0.01': 0.01, 'mesh:0.1': 0.1})
+        for key, tol in nm.ENGINE_TOLS.items():
+            self.assertEqual(nm.engine_tolerance(key), tol)
+            self.assertEqual(nm.engine_key(tol), key)
+            for r in (3.0, 25.0):
+                n = nm.circle_segments(r, tol)
+                if n < nm.MESH_MAX_SEGMENTS:
+                    self.assertLessEqual(r * (1 - math.cos(math.pi / n)), tol + 1e-12)
+        for key in (None, 'auto', '0.1', 'gpu:max', 0.1):
+            self.assertIsNone(nm.engine_tolerance(key))
+
+    def _arc(self, count=200, radius=20.0):
+        t = np.linspace(0.0, math.pi, count + 1)
+        pts = np.column_stack([50 + radius * np.cos(t), 20 + radius * np.sin(t), np.full(t.size, -5.0)])
+        return pts, pts[:-1], pts[1:]
+
+    def test_thin_path_stays_within_tolerance(self):
+        pts, P0, P1 = self._arc()
+        groups = [(i, i + 1) for i in range(len(P0))]
+        keys = np.zeros(len(P0), dtype=np.int64)
+        self.assertEqual(nm.thin_path(P0, P1, groups, keys, 0.0), groups)
+        self.assertEqual(nm.thin_path(P0, P1, groups, keys - 1, 0.1), groups)           # 급속은 합치지 않는다
+        for tol in (0.005, 0.095):
+            out = nm.thin_path(P0, P1, groups, keys, tol)
+            self.assertLess(len(out), len(groups))
+            self.assertEqual([out[0][0]] + [e for _s, e in out], [s for s, _e in out] + [len(P0)])
+            for s, e in out:
+                a, b = pts[s], pts[e]
+                off = np.linalg.norm(np.cross(pts[s:e + 1] - a, (b - a) / np.linalg.norm(b - a)), axis=1)
+                self.assertLessEqual(off.max(), tol + 1e-9)
+        # 공구 축이 도는 구간은 자세 어긋남까지 본다: 축이 한 번에 꺾이면 합치지 않는다
+        A0 = np.tile([0.0, 0.0, 1.0], (2, 1))
+        A1 = np.array([[0.0, 0.0, 1.0], [0.0, math.sin(0.1), math.cos(0.1)]])
+        line0, line1 = np.array([[0.0, 0, 0], [1, 0, 0]]), np.array([[1.0, 0, 0], [2, 0, 0]])
+        self.assertEqual(nm.thin_path(line0, line1, [(0, 1), (1, 2)], [0, 0], 0.095, A0, A1, 20.0), [(0, 1), (1, 2)])
+
+    def test_coarser_tolerance_keeps_volume_close(self):
+        _pts, P0, P1 = self._arc()
+        n, volumes = len(P0), {}
+        for tol in nm.ENGINE_TOLS.values():
+            stock = nm.MeshStock(self.bounds, tol=tol)
+            self.assertEqual(stock.resolution, tol)
+            stock.cut_batch(P0, P1, [self.flat], np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int))
+            volumes[tol] = stock.volume()
+        wall = 2 * math.pi * 20 * 5 * 2                 # 홈 양쪽 벽 넓이보다 넉넉한 값
+        for tol in (0.01, 0.1):
+            self.assertLess(abs(volumes[tol] - volumes[0.005]), wall * 2 * tol)
+
     def test_sweep_matches_convex_hull(self):
         solid = nm.ToolSolid(self.ball, 30.0)
         for d in ([5.0, 0, 0], [0, 0, -3.0], [3.0, 2.0, -1.0]):
@@ -145,6 +194,15 @@ class MeshEngineViewerTests(unittest.TestCase):
         viewer._sim_advance_to_seq(5)
         self.assertTrue(viewer.sim_wait())
         self.assertGreater(viewer.sim_stock.volume(), end_volume)
+        # v3.1.0: 오차 0.01 / 0.1 mm도 같은 엔진
+        for key, tol in (('mesh:0.01', 0.01), ('mesh:0.1', 0.1)):
+            self.assertEqual(nv.normalize_resolution_key(key, gpu_available=False), key)
+            self.assertIn('%g mm' % tol, nv.sim_resolution_label(key))
+            viewer.apply_stock_spec(make_spec(), key, True)
+            self.assertTrue(viewer.sim_wait())
+            self.assertIsInstance(viewer.sim_stock, nm.MeshStock)
+            self.assertEqual((viewer.sim_stock.tol, viewer.sim_resolution), (tol, tol))
+            self.assertIn('%g mm' % tol, viewer.sim_engine_info_text())
         # 기존 엔진 키는 그대로 기존 엔진
         viewer.apply_stock_spec(make_spec(), 0.5, True)
         self.assertTrue(viewer.sim_wait())

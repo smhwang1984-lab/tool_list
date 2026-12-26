@@ -13,6 +13,14 @@ import { DEFAULT_STOCK_COLOR, SIM_EDGE_SEGMENT_LIMIT } from './mesh';
 
 export const MESH_ENGINE_KEY = 'mesh:ultra';
 export const MESH_CHORD_TOL = 0.005;
+/** 툴패스가 원호를 나눌 때 이미 쓴 현 오차 — 경로를 줄일 때는 남은 만큼(오차 - 이 값)만 쓴다 */
+const PATH_ARC_TOL = 0.005;
+const THIN_MAX = 64;
+/** 형상 오차 tol 에서 경로를 줄일 때 허용하는 벗어남(mm). 0.005 mm 는 0 — 툴패스를 그대로 쓴다 */
+export const pathTolerance = (tol: number): number => Math.max(0, tol - PATH_ARC_TOL);
+/** 여러 계산 스레드가 조각을 나눠 맡을 때 이 스레드의 번호와 전체 수 */
+export interface StockPart { i: number; n: number }
+export const WHOLE: StockPart = { i: 0, n: 1 };
 export const MESH_MIN_SEGMENTS = 24;
 export const MESH_MAX_SEGMENTS = 160;
 export const MESH_CHUNK_SEGMENTS = 192;
@@ -240,14 +248,61 @@ export function mergeCollinear(p0: Float64Array, p1: Float64Array, from: number,
   return groups;
 }
 
+/** mergeCollinear 가 만든 묶음 중 이어진 것끼리, 사이 점이 한 직선에서 tol 안에 있으면 더 합친다 — 원본 thin_path.
+ *  keyOf 가 '' 인 선분(급속 등)은 합치지 않는다. 공구 축이 있으면 공구 끝에서 reach 떨어진 곳의 자세 어긋남도 더해 본다. */
+export function thinPath(p0: Float64Array, p1: Float64Array, groups: [number, number][], keyOf: (i: number) => string, tol: number,
+  a0: Float64Array | null = null, a1: Float64Array | null = null, reach = 0): [number, number][] {
+  if (tol <= 0 || groups.length < 2) return groups;
+  const near = (A: Float64Array, i: number, B: Float64Array, j: number): boolean =>
+    Math.abs(A[i * 3]! - B[j * 3]!) <= 1e-9 && Math.abs(A[i * 3 + 1]! - B[j * 3 + 1]!) <= 1e-9 && Math.abs(A[i * 3 + 2]! - B[j * 3 + 2]!) <= 1e-9;
+  const fits = (first: number, last: number): boolean => {
+    const s = groups[first]![0] * 3, e = (groups[last]![1] - 1) * 3;
+    const ax = p0[s]!, ay = p0[s + 1]!, az = p0[s + 2]!;
+    const dx = p1[e]! - ax, dy = p1[e + 1]! - ay, dz = p1[e + 2]! - az, dd = dx * dx + dy * dy + dz * dz;
+    if (dd < 1e-12) return false;
+    let before = 0;
+    for (let g = first; g < last; g++) {
+      const m = (groups[g]![1] - 1) * 3;
+      const vx = p1[m]! - ax, vy = p1[m + 1]! - ay, vz = p1[m + 2]! - az;
+      const t = (vx * dx + vy * dy + vz * dz) / dd;
+      if (t < before || t > 1) return false;             // 되돌아가는 경로는 합치지 않는다
+      before = t;
+      let off = Math.hypot(vx - t * dx, vy - t * dy, vz - t * dz);
+      if (a0 && a1) {
+        const q = (k: number): number => a0[s + k]! + (a1[e + k]! - a0[s + k]!) * t - a1[m + k]!;
+        off += reach * Math.hypot(q(0), q(1), q(2));
+      }
+      if (off > tol) return false;
+    }
+    return true;
+  };
+  const out: [number, number][] = [];
+  for (let i = 0; i < groups.length;) {
+    const key = keyOf(groups[i]![0]);
+    let j = i + 1;
+    while (j < groups.length && j - i < THIN_MAX && key !== '' && keyOf(groups[j]![0]) === key
+      && near(p0, groups[j]![0], p1, groups[j]![0] - 1) && (!a0 || !a1 || near(a0, groups[j]![0], a1, groups[j]![0] - 1)) && fits(i, j)) j++;
+    out.push([groups[i]![0], groups[j - 1]![1]]);
+    i = j;
+  }
+  return out;
+}
+
 type Snap = { tiles: MManifold[]; ids: Map<number, number>; count: number };
+/** 꼭짓점 배열의 상자 */
+export function boxOf(v: Float32Array): { min: [number, number, number]; max: [number, number, number] } {
+  const min: [number, number, number] = [Infinity, Infinity, Infinity], max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < v.length; i += 3) for (let c = 0; c < 3; c++) { const x = v[i + c]!; if (x < min[c]!) min[c] = x; if (x > max[c]!) max[c] = x; }
+  return { min, max };
+}
 type Item = { m: MManifold; box: { min: number[]; max: number[] } };
 
 export class MeshStock {
   readonly isMesh = true;
   readonly x0: number; readonly x1: number; readonly y0: number; readonly y1: number;
   readonly zlo: number; readonly ztop: number;
-  readonly resolution = MESH_CHORD_TOL;
+  /** 형상 오차(mm) */
+  readonly resolution: number;
   readonly nx = 0; readonly ny = 0;
   readonly tallTools: boolean;
   tileX: number[]; tileY: number[];
@@ -262,8 +317,10 @@ export class MeshStock {
   private tb: [number, number, number, number][] = [];
   private readonly m: ManifoldToplevel;
 
-  constructor(m: ManifoldToplevel, bounds: Bounds, tallTools = true) {
+  /** part: 여러 계산 스레드로 나눌 때 이 소재가 맡은 타일 묶음(타일끼리는 서로 상관없다) */
+  constructor(m: ManifoldToplevel, bounds: Bounds, tallTools = true, tol = MESH_CHORD_TOL, private readonly part = WHOLE) {
     this.m = m;
+    this.resolution = tol;
     [this.x0, this.x1] = bounds.X; [this.y0, this.y1] = bounds.Y; [this.zlo, this.ztop] = bounds.Z;
     this.tallTools = tallTools;
     const lx = this.x1 - this.x0, ly = this.y1 - this.y0;
@@ -278,7 +335,7 @@ export class MeshStock {
 
   private tileBoxes(): [number, number, number, number][] {
     const out: [number, number, number, number][] = [];
-    for (let j = 0; j < this.tileY.length - 1; j++) for (let i = 0; i < this.tileX.length - 1; i++) out.push([this.tileX[i]!, this.tileX[i + 1]!, this.tileY[j]!, this.tileY[j + 1]!]);
+    for (let j = 0; j < this.tileY.length - 1; j++) for (let i = 0; i < this.tileX.length - 1; i++) if ((i + j * 2 + (j >> 1)) % this.part.n === this.part.i) out.push([this.tileX[i]!, this.tileX[i + 1]!, this.tileY[j]!, this.tileY[j + 1]!]);
     return out;
   }
 
@@ -328,7 +385,7 @@ export class MeshStock {
     const height = tall ? (this.ztop - this.zlo) + Math.max(tool.length, tool.cutLength) + 1 : Math.max(tool.cutLength, 1e-3);
     const key = `${tool.radius}|${tool.typeName}|${JSON.stringify(tool.profileParams())}|${height.toFixed(6)}`;
     let s = this.solids.get(key);
-    if (!s) { s = new ToolSolid(this.m, tool, height); this.solids.set(key, s); }
+    if (!s) { s = new ToolSolid(this.m, tool, height, this.resolution); this.solids.set(key, s); }
     return s;
   }
 
@@ -337,11 +394,14 @@ export class MeshStock {
     return new this.m.Manifold(mesh);
   }
 
-  private sweep(solid: ToolSolid, p0: number[], p1: number[], a0: number[] | null, a1: number[] | null): MManifold {
-    if (!a0 || !a1) { const s = solid.sweepArrays(p0, p1); return this.fromArrays(s.verts, s.tris); }
+  /** 꼭짓점들이 맡은 타일 중 하나라도 건드릴 수 있나 — 아니면 입체를 만들 필요가 없다 */
+  private reaches(v: Float32Array): boolean { return this.tilesHit(boxOf(v)).length > 0; }
+
+  private sweep(solid: ToolSolid, p0: number[], p1: number[], a0: number[] | null, a1: number[] | null): MManifold | null {
+    if (!a0 || !a1) { const s = solid.sweepArrays(p0, p1); return this.reaches(s.verts) ? this.fromArrays(s.verts, s.tris) : null; }
     const cos = Math.max(-1, Math.min(1, a0[0]! * a1[0]! + a0[1]! * a1[1]! + a0[2]! * a1[2]!));
     const angle = Math.acos(cos) * 180 / Math.PI;
-    if (angle < 0.05) { const o = solid.oriented(a0); const s = solid.sweepArrays(p0, p1, o.V, o.N); return this.fromArrays(s.verts, s.tris); }
+    if (angle < 0.05) { const o = solid.oriented(a0); const s = solid.sweepArrays(p0, p1, o.V, o.N); return this.reaches(s.verts) ? this.fromArrays(s.verts, s.tris) : null; }
     const steps = Math.max(1, Math.ceil(angle / 1.0));
     const parts: MManifold[] = [];
     let prevP = p0, prevA = a0;
@@ -437,17 +497,20 @@ export class MeshStock {
     const valid = (i: number): boolean => { const t = seg.slot[i]!; return t >= 0 && t < tools.length && !!tools[t]; };
     const keys: string[] = [];
     for (let i = from; i < to; i++) keys.push(`${seg.slot[i]}|${seg.color[i]}|${seg.rapid[i]}|${vertical(i) ? 1 : 0}|${valid(i) ? 1 : 0}`);
-    const groups = to - from > 1 ? mergeCollinear(seg.p0, seg.p1, from, to, keys) : [[from, to] as [number, number]];
+    let groups = to - from > 1 ? mergeCollinear(seg.p0, seg.p1, from, to, keys) : [[from, to] as [number, number]];
+    const thin = pathTolerance(this.resolution);
+    if (thin > 0) groups = thinPath(seg.p0, seg.p1, groups, (i) => (seg.rapid[i] || !valid(i) ? '' : keys[i - from]!), thin, axes0, axes1, Math.max(0, ...tools.map((t) => t?.cutLength ?? 0)));
     this.flush();
     for (const [s, e] of groups) {
       if (!valid(s)) continue;
       const tool = tools[seg.slot[s]!]!;
       const p0 = [seg.p0[s * 3]!, seg.p0[s * 3 + 1]!, seg.p0[s * 3 + 2]!];
       const p1 = [seg.p1[(e - 1) * 3]!, seg.p1[(e - 1) * 3 + 1]!, seg.p1[(e - 1) * 3 + 2]!];
-      let raw: MManifold;
+      let raw: MManifold | null;
       if (vertical(s)) raw = this.sweep(this.solidFor(tool, tall), p0, p1, null, null);
       else raw = this.sweep(this.solidFor(tool, false), p0, p1,
         [axes0![s * 3]!, axes0![s * 3 + 1]!, axes0![s * 3 + 2]!], [axes1![(e - 1) * 3]!, axes1![(e - 1) * 3 + 1]!, axes1![(e - 1) * 3 + 2]!]);
+      if (!raw) continue;
       if (raw.isEmpty()) { raw.delete(); continue; }
       const m = raw.asOriginal();
       raw.delete();
@@ -473,7 +536,7 @@ export class MeshStock {
   }
 
   private seamKeep(V: Float32Array, np: number, a: number, b: number, c: number): boolean {
-    if (this.tiles.length <= 1) return true;
+    if (this.tileX.length <= 2 && this.tileY.length <= 2) return true;
     for (const [axis, edges] of [[0, this.tileX], [1, this.tileY]] as [number, number[]][]) {
       for (let k = 1; k < edges.length - 1; k++) {
         const ed = edges[k]!;

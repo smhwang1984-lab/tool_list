@@ -61,7 +61,7 @@ beforeAll(async () => { M = await loadMeshModule(); });
 
 describe('선반 초고정밀 — 단위', () => {
   it('해상도 키', () => {
-    for (const k of [...LATHE_RES_CPU_KEYS, 'mesh:ultra']) expect(normalizeLatheResolutionKey(k)).toBe(k);
+    for (const k of [...LATHE_RES_CPU_KEYS, 'mesh:ultra', 'mesh:0.01', 'mesh:0.1']) expect(normalizeLatheResolutionKey(k)).toBe(k);
     for (const k of ['gpu:auto', '1.0', undefined, 3]) expect(normalizeLatheResolutionKey(k)).toBe('자동');
   });
 
@@ -130,6 +130,12 @@ describe('선반 초고정밀 — 원본 골든', () => {
       s.cutRange(prog, 0, g.cut_segments);
       expect(Math.abs(s.volume() / g.volume - 1), '체적').toBeLessThan(1e-4);
       expect(s.threadCutCount).toBe(g.thread_cut_count);
+      for (const [tol, volume] of Object.entries(g.tol_volume as Record<string, number>)) {
+        const other = new LatheMeshStock(M, new LatheStockSpec(g.spec.diameter, g.spec.length, g.spec.front_z, g.spec.bore).bounds(), prog.engine === 'lathe3d', Number(tol));
+        other.cutRange(prog, 0, g.cut_segments);
+        expect(Math.abs(other.volume() / volume - 1), `오차 ${tol}`).toBeLessThan(1e-4);
+        other.dispose();
+      }
       expect(s.rapidWarnings.map((w) => [w.src ?? -1, w.seq])).toEqual(g.rapid_warnings);
       const solid = s.solidMesh();
       expect(closedVolume(solid.positions, solid.indices).open, '열린 모서리').toBe(0);
@@ -171,7 +177,7 @@ describe('선반 초고정밀 — 엔진 연결', () => {
       return c.volume;
     };
     engine.handle({ t: 'program', source: { kind: 'lathe', res, geometry: fakeGeometry() } });
-    engine.handle({ t: 'stock', bounds: new LatheStockSpec(100, 120, 5).bounds(), resolution: null, enabled: true, mesh: true });
+    engine.handle({ t: 'stock', bounds: new LatheStockSpec(100, 120, 5).bounds(), resolution: null, enabled: true, mesh: 0.005 });
     const end = res.seq_to_line.length;
     await goto(end);
     expect(last().status.mesh).toBe(true);
@@ -194,7 +200,7 @@ describe('선반 초고정밀 — 엔진 연결', () => {
     LatheMeshStock.prototype.cutRange = () => { throw new Error('메모리 부족'); };
     try {
       engine.handle({ t: 'program', source: { kind: 'lathe', res, geometry: fakeGeometry() } });
-      engine.handle({ t: 'stock', bounds: new LatheStockSpec(100, 120, 5).bounds(), resolution: 0.2, enabled: true, mesh: true });
+      engine.handle({ t: 'stock', bounds: new LatheStockSpec(100, 120, 5).bounds(), resolution: 0.2, enabled: true, mesh: 0.005 });
       engine.handle({ t: 'target', seq: res.seq_to_line.length, show: false, id: 7 });
       while (last().status.ack !== 7) await new Promise((r) => setTimeout(r, 2));
     } finally { LatheMeshStock.prototype.cutRange = cut; }

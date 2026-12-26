@@ -443,7 +443,7 @@ M30
         viewer = self.load()
         dialog = self.isolated_dialog(viewer)
         self.assertEqual([dialog.resolution_combo.itemData(i) for i in range(dialog.resolution_combo.count())],
-                         [None, '자동', '0.02', '0.05', '0.1', '0.2', None, self.MESH])
+                         [None, '자동', '0.02', '0.05', '0.1', '0.2', None, self.MESH, 'mesh:0.01', 'mesh:0.1'])
         self.assertFalse(dialog.export_button.isEnabled())
         for key, value in (('diameter', 50.0), ('length', 40.0), ('front_z', 0.0)):
             dialog.dim_spins[key].setValue(value)

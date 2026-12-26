@@ -35,8 +35,11 @@ beforeAll(async () => { M = await loadMeshModule(); });
 describe('초고정밀 엔진 — 단위', () => {
   it('해상도 목록 키', () => {
     expect(normalizeResolutionKey('mesh:ultra', false)).toBe('mesh:ultra');
-    expect(simResolutionOf('mesh:ultra')).toEqual({ mesh: true });
-    expect(resolutionLabel('mesh:ultra')).toContain('초고정밀');
+    for (const [key, tol] of [['mesh:ultra', 0.005], ['mesh:0.01', 0.01], ['mesh:0.1', 0.1]] as const) {
+      expect(normalizeResolutionKey(key, false)).toBe(key);
+      expect(simResolutionOf(key)).toEqual({ mesh: tol });
+      expect(resolutionLabel(key)).toBe(`초고정밀 (솔리드 · 오차 ${tol} mm)`);
+    }
   });
 
   it('원 분할 수는 현 오차 0.005mm 를 지킨다', () => {
@@ -87,6 +90,13 @@ describe('초고정밀 엔진 골든', () => {
       }
       expect(Math.abs(stock.volume() - g.volume) / g.volume).toBeLessThan(1e-6);
       expect(stock.cutCount).toBe(g.cut_count);
+      // 원본 v3.1.0: 오차 0.01 / 0.1 mm 도 데스크톱과 같은 부피
+      for (const [tol, volume] of Object.entries(g.tol_volume as Record<string, number>)) {
+        const other = new MeshStock(M, b, !g.tilted, Number(tol));
+        other.cutRange(prog.seg, prog.tools, 0, n, g.tilted ? prog.axes0 : null, g.tilted ? prog.axes1 : null);
+        expect(Math.abs(other.volume() / volume - 1), `오차 ${tol}`).toBeLessThan(1e-6);
+        other.dispose();
+      }
       expect(stock.rapidWarnings.map((w) => [w.src, w.seq])).toEqual(g.rapid_warnings);
       // 공구 색별 표면적
       const mesh = stock.buildMesh(() => [1, 1, 1]);

@@ -177,8 +177,15 @@ def main(argv):
             area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
             for cid, a in zip(cids[keep].tolist(), area.tolist()):
                 areas[str(cid)] = areas.get(str(cid), 0.0) + a
+        # v3.1.0: 오차 0.01 / 0.1 mm도 두 앱이 같은 부피인지 본다
+        tol_volume = {}
+        for tol in (0.01, 0.1):
+            other = nc_sim_mesh.MeshStock(bounds, tall_tools=not tilted, tol=tol)
+            other.cut_batch(seg['p0'][:n], seg['p1'][:n], viewer._sim_tools, seg['slot'][:n], seg['rapid'][:n],
+                            seg['color'][:n], src_lines=seg['src'][:n], seqs=seg['seq1'][:n], **extra)
+            tol_volume[str(tol)] = other.volume()
         meta = {'file': name, 'machine': machine, 'specs': nc_sim_clean(viewer.machine_specs.get(machine, {})),
-                'bounds': {k: list(v) for k, v in bounds.items()}, 'limit': n, 'tilted': tilted,
+                'tol_volume': tol_volume, 'bounds': {k: list(v) for k, v in bounds.items()}, 'limit': n, 'tilted': tilted,
                 'tiles': len(stock.tiles), 'volume': stock.volume(), 'color_area': areas,
                 'cut_count': stock.cut_count, 'rapid_warnings': [[a, b] for a, b in stock.rapid_cut_warnings]}
         stem = Path(name).stem + '__mesh'

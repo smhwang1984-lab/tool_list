@@ -62,14 +62,14 @@ export function showLatheStockDialog(ctx: LatheStockDialogContext): void {
   const lineLabel = el('label', { class: 'stock-enable' });
   lineLabel.append(lineCheck, document.createTextNode(' 툴패스 선 표시 (끄면 가공 형상이 잘 보입니다)'));
   const note = el('div', { class: 'stock-note' });
-  note.textContent = '소재는 앞면 Z 에서 -Z 쪽으로 길이만큼, 중심축은 X0 입니다. 선삭·홈·나사(G76, 피치 간격 V홈)·중심 드릴/엔드밀을 깎고, 턴밀(M35) 이동은 3D 복셀로 깎습니다. 초고정밀(솔리드)을 고르면 격자 없이 단면과 입체에서 바로 빼서 벽·모서리가 정확합니다(형상 오차 0.005 mm). 초고정밀은 기본 엔진 형상을 먼저 보여 주고 계산이 끝나면 바뀝니다. 3/4·1/2·원통 보기는 뷰어의 [단면] 버튼으로 바꿉니다.';
+  note.textContent = '소재는 앞면 Z 에서 -Z 쪽으로 길이만큼, 중심축은 X0 입니다. 선삭·홈·나사(G76, 피치 간격 V홈)·중심 드릴/엔드밀을 깎고, 턴밀(M35) 이동은 3D 복셀로 깎습니다. 초고정밀(솔리드)을 고르면 격자 없이 단면과 입체에서 바로 빼서 벽·모서리가 정확합니다(형상 오차 0.005 / 0.01 / 0.1 mm 중 선택, 클수록 빨리 끝납니다). 초고정밀은 기본 엔진 형상을 먼저 보여 주고 계산이 끝나면 바뀝니다. 3/4·1/2·원통 보기는 뷰어의 [단면] 버튼으로 바꿉니다.';
   const statusLabel = el('div', { class: 'stock-status' });
   body.append(enableLabel, lineLabel, note, statusLabel);
 
   const refreshStatus = (): void => {
     const st = ctx.status();
     const parts: string[] = [];
-    if (st.hasStock && st.mesh) parts.push(`초고정밀(솔리드) · 형상 오차 0.005mm · 삼각형 ${st.meshTris.toLocaleString()}개 · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
+    if (st.hasStock && st.mesh) parts.push(`초고정밀(솔리드) · 형상 오차 ${st.resolution}mm · 삼각형 ${st.meshTris.toLocaleString()}개 · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
     else if (st.hasStock) parts.push(`선반 격자 ${st.nx}×${st.ny} (${(st.cells / 1000).toFixed(0)}천 칸, ${st.resolution}mm) · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
     if (st.meshError) parts.push(st.meshError);
     if (st.engine === 'lathe3d' && !st.mesh) parts.push('턴밀(M35)이 있어 3D 복셀로 계산합니다(선삭 세부는 복셀 크기로 표시됩니다).');

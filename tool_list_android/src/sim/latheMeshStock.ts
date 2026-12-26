@@ -7,7 +7,7 @@
 // WebAssembly 객체는 GC 가 치우지 않으므로 delete() 로 직접 놓는다(스냅샷이 쥔 것은 남긴다).
 import type { CrossSection, Manifold as MManifold, ManifoldToplevel, Mat4 } from 'manifold-3d';
 import { DEFAULT_STOCK_COLOR, SIM_EDGE_SEGMENT_LIMIT } from './mesh';
-import { MESH_CHORD_TOL, MESH_CREASE_DEG, MESH_LIGHT, MESH_MIN_SEGMENTS, MESH_RAPID_EPS, MESH_SHADE_MIN, mergeCollinear, toolProfile, ToolSolid } from './meshStock';
+import { boxOf, MESH_CHORD_TOL, MESH_CREASE_DEG, MESH_LIGHT, MESH_MIN_SEGMENTS, MESH_RAPID_EPS, MESH_SHADE_MIN, mergeCollinear, pathTolerance, thinPath, toolProfile, ToolSolid, WHOLE } from './meshStock';
 import { LATHE_CAP_COLOR, RAPID_HIT_MIN_AREA, UNCUT, type LatheBounds, type SectionMode } from './latheStock';
 import type { LatheProgram } from './latheSegments';
 import { convexHull, type LatheTool } from './latheTool';
@@ -19,7 +19,7 @@ const MILL_FLUSH = 128;
 const SLAB_TARGET = 8;
 const SLAB_MIN_MM = 4;
 const MILL_ROTATE_MAX_DEG = 5;
-const MILL_RAPID_MIN_VOLUME = 0.05;
+export const MILL_RAPID_MIN_VOLUME = 0.05;
 const OWNER_TOL = 5e-4;
 const SECTION_EPS = 1e-5;
 const DISPLAY_TRI_LIMIT = 900_000;
@@ -46,7 +46,9 @@ interface Box { min: readonly number[]; max: readonly number[] }
 interface Sweep { m: MManifold; box: Box }
 interface Snap { section: CrossSection; cuts: Cut[]; tiles: MManifold[] | null; slabs: CrossSection[] | null; ids: Map<number, number>; milled: boolean; threads: number }
 interface Edges { e: Float64Array; colors: Int32Array; count: number }
-export interface LatheMeshData { positions: Float32Array; colors: Float32Array; indices: Uint32Array; edges: Float32Array }
+/** 다른 계산 스레드가 맡은 조각과 맞닿은 면. 두 쪽을 받은 화면 층이 비교해 같으면 버리고, 다르면(드러난 면) 그린다 */
+export interface SeamWall { key: string; moments: V3; positions: Float32Array; milled: readonly [number, number, number]; shade: number }
+export interface LatheMeshData { positions: Float32Array; colors: Float32Array; indices: Uint32Array; edges: Float32Array; walls?: SeamWall[] }
 
 /** 반지름을 현 오차 안에서 도는 원주 분할 수(4의 배수) */
 export function revolveSegments(radius: number, tol = MESH_CHORD_TOL): number {
@@ -55,10 +57,10 @@ export function revolveSegments(radius: number, tol = MESH_CHORD_TOL): number {
 }
 
 /** 솔리드 엔진이 쓸 선삭 단면 (r, z) */
-function solidPolygon(tool: LatheTool): Pt[] | null {
+function solidPolygon(tool: LatheTool, tol: number): Pt[] | null {
   if (!tool.poly) return null;
   if (tool.millShape) {
-    const prof = toolProfile(tool.millShape, tool.millShape.cutLength);
+    const prof = toolProfile(tool.millShape, tool.millShape.cutLength, tol);
     return [...prof, [0, prof[prof.length - 1]![1]]];
   }
   const p = tool.solidPoly ?? tool.poly;
@@ -85,12 +87,15 @@ const maxDiff = (a: Float64Array, i: number, b: Float64Array, j: number): number
 
 export class LatheMeshStock {
   readonly isLatheMesh = true;
-  readonly resolution = MESH_CHORD_TOL;
+  /** 형상 오차(mm) */
+  readonly resolution: number;
   readonly nx = 0; readonly ny = 0;
   readonly zlo: number; readonly ztop: number; readonly rMin: number; readonly rMax: number;
   readonly nTheta: number;
   readonly slabZ: number[];
   rapidWarnings: { src: number | null; seq: number | null }[] = [];
+  /** 조각을 여러 스레드로 나눴을 때 턴밀 급속이 깎은 부피 — 화면 층이 스레드끼리 더해 MILL_RAPID_MIN_VOLUME 과 비교한다 */
+  readonly rapidHits = new Map<string, { src: number[]; v: number }>();
   threadCutCount = 0;
   milled = false;
   section: CrossSection;
@@ -109,9 +114,10 @@ export class LatheMeshStock {
   private edgeCache: Edges | null = null;
   private readonly area0: number;
 
-  constructor(private readonly m: ManifoldToplevel, b: LatheBounds, readonly turnmill: boolean) {
+  constructor(private readonly m: ManifoldToplevel, b: LatheBounds, readonly turnmill: boolean, tol = MESH_CHORD_TOL, readonly part = WHOLE) {
+    this.resolution = tol;
     [this.zlo, this.ztop] = b.z; [this.rMin, this.rMax] = b.r;
-    this.nTheta = revolveSegments(this.rMax);
+    this.nTheta = revolveSegments(this.rMax, tol);
     const n = Math.max(1, Math.min(SLAB_TARGET, Math.trunc((this.ztop - this.zlo) / SLAB_MIN_MM)));
     this.slabZ = Array.from({ length: n + 1 }, (_, i) => (i === n ? this.ztop : this.zlo + ((this.ztop - this.zlo) * i) / n));
     for (let i = 0; i < n; i++) for (const [sy, sz] of SECTOR_SIGN) {
@@ -155,7 +161,7 @@ export class LatheMeshStock {
   reset(): void {
     this.dispose();
     this.section = this.rect(this.rMin, this.rMax, this.zlo, this.ztop);
-    this.cuts = []; this.idColor = new Map(); this.rapidWarnings = [];
+    this.cuts = []; this.idColor = new Map(); this.rapidWarnings = []; this.rapidHits.clear();
     this.milled = false; this.threadCutCount = 0;
     this.touchAll();
   }
@@ -181,7 +187,7 @@ export class LatheMeshStock {
   anyCut(): boolean { return this.milled || this.section.area() < this.area0 - 1e-6; }
   triangleCount(): number {
     if (this.tiles) { let n = 0; for (const t of this.tiles) n += t.numTri(); return n; }
-    return this.section.numVert() * 2 * this.nTheta;
+    return this.part.i > 0 ? 0 : this.section.numVert() * 2 * this.nTheta;
   }
   cellCount(): number { return this.tiles ? this.triangleCount() : this.section.numVert(); }
 
@@ -247,7 +253,7 @@ export class LatheMeshStock {
 
   private polyOf(tool: LatheTool): Pt[] | null {
     let p = this.polys.get(tool);
-    if (p === undefined) { p = solidPolygon(tool); this.polys.set(tool, p); }
+    if (p === undefined) { p = solidPolygon(tool, this.resolution); this.polys.set(tool, p); }
     return p;
   }
 
@@ -294,10 +300,14 @@ export class LatheMeshStock {
     return out;
   }
 
-  private slabTiles(s: CrossSection): MManifold[] {
+  /** 이 스레드가 맡은 조각인가 — 구간·사분면을 엇갈려 나눠 한 곳에 몰린 가공도 고르게 나뉜다 */
+  private owns(idx: number): boolean { return ((idx % 4) + (idx >> 2)) % this.part.n === this.part.i; }
+
+  /** 한 구간의 사분면 조각 4개(맡지 않은 조각은 빈 것) */
+  private slabTiles(s: CrossSection, slab: number): MManifold[] {
     if (s.isEmpty()) return SECTOR_MATRIX.map(() => this.m.Manifold.union([]));
     const quarter = s.revolve(this.nTheta, 90);
-    const out = SECTOR_MATRIX.map((mat) => { const t = quarter.transform(mat); const o = t.asOriginal(); t.delete(); return o; });
+    const out = SECTOR_MATRIX.map((mat, k) => { if (!this.owns(slab * 4 + k)) return this.m.Manifold.union([]); const t = quarter.transform(mat); const o = t.asOriginal(); t.delete(); return o; });
     quarter.delete();
     return out;
   }
@@ -308,7 +318,7 @@ export class LatheMeshStock {
     const n = this.slabZ.length - 1;
     if (!this.tiles) {
       this.slabs = Array.from({ length: n }, (_, i) => this.slabSection(i));
-      this.tiles = this.slabs.flatMap((s) => this.slabTiles(s));
+      this.tiles = this.slabs.flatMap((s, i) => this.slabTiles(s, i));
       this.pending = this.tiles.map(() => []);
       this.synced = true;
       return;
@@ -320,7 +330,7 @@ export class LatheMeshStock {
       if (Math.abs(s.area() - this.slabs![i]!.area()) <= 1e-9) { s.delete(); continue; }
       this.drop(this.slabs![i]!);
       this.slabs![i] = s;
-      this.slabTiles(s).forEach((part, k) => {
+      this.slabTiles(s, i).forEach((part, k) => {
         const old = this.tiles![i * 4 + k]!;
         const res = old.intersect(part);
         res.status();
@@ -366,19 +376,20 @@ export class LatheMeshStock {
   }
 
   /** 공구 축을 axis 로 고정한 직선 이동의 스윕 */
-  private pose(solid: ToolSolid, p0: V3, p1: V3, axis: V3): Sweep {
+  private pose(solid: ToolSolid, p0: V3, p1: V3, axis: V3): Sweep | null {
     const o = solid.oriented(axis);
     const s = solid.sweepArrays(p0, p1, o.V, o.N);
+    if (!this.tilesHit(boxOf(s.verts)).length) return null;       // 맡은 조각에 닿지 않는다
     const m = new this.m.Manifold(new this.m.Mesh({ numProp: 3, vertProperties: s.verts, triVerts: s.tris }));
     return { m, box: m.boundingBox() };
   }
 
   /** C축이 도는 선분의 스윕 조각들 — 각도를 나눠 구간마다 가운데 자세로 직선 이동시킨다(원본 _rotate_parts) */
-  private rotateParts(solid: ToolSolid, p0: V3, p1: V3, a0: V3, a1: V3, openStart: boolean, openEnd: boolean): Sweep[] {
+  private rotateParts(solid: ToolSolid, p0: V3, p1: V3, a0: V3, a1: V3, openStart: boolean, openEnd: boolean): (Sweep | null)[] {
     const angle = Math.acos(Math.max(-1, Math.min(1, a0[0] * a1[0] + a0[1] * a1[1] + a0[2] * a1[2])));
     const tip = Math.min(Math.hypot(p0[1], p0[2]), Math.hypot(p1[1], p1[2]));
     const depth = Math.max(Math.min(this.rMax - tip, solid.height), 1e-3);
-    const limit = Math.min((MILL_ROTATE_MAX_DEG * Math.PI) / 180, Math.sqrt(8 * solid.radius * MESH_CHORD_TOL) / depth);
+    const limit = Math.min((MILL_ROTATE_MAX_DEG * Math.PI) / 180, Math.sqrt(8 * solid.radius * this.resolution) / depth);
     const steps = Math.max(1, Math.ceil(angle / limit - 1e-9));
     const parts = openStart ? [this.pose(solid, p0, p0, a0)] : [];
     for (let k = 0; k < steps; k++) {
@@ -397,20 +408,21 @@ export class LatheMeshStock {
   }
 
   /** 급속의 조각 중 소재를 깎는 것만 돌려준다. 많이 깎으면 onHit 을 부른다. */
-  private rapidParts(parts: Sweep[], onHit: () => void): Sweep[] {
+  private rapidParts(list: (Sweep | null)[], onHit: (volumes: Map<number, number>) => void): Sweep[] {
+    const parts = list.filter((s): s is Sweep => !!s);
     const keepIf = (list: Sweep[], ok: (s: Sweep) => boolean): Sweep[] => list.filter((s) => { if (ok(s)) return true; s.m.delete(); return false; });
     const near = keepIf(parts, (s) => this.overlap(s) > MESH_RAPID_EPS);
     if (!near.length) return [];
     this.flushMill([...new Set(near.flatMap((s) => this.tilesHit(s.box)))]);
     const vol = new Map(near.map((s) => [s, this.overlap(s)] as const));
-    if (Math.max(...vol.values()) > MILL_RAPID_MIN_VOLUME) onHit();
+    onHit(new Map([...vol].map(([s, v]) => [list.indexOf(s), v])));
     return keepIf(near, (s) => vol.get(s)! > MESH_RAPID_EPS);
   }
 
   private mill(p: LatheProgram, a: number, b: number): void {
     this.syncTiles();
     const { seg, axes0: A0, axes1: A1 } = p;
-    const before = this.tileVolume();
+    const before = this.milled ? null : this.tileVolume();
     const moving = (i: number): boolean => maxDiff(A0, i, A1, i) > 1e-9;
     /** 앞 선분과 같은 공구·색·급속으로 자세까지 이어진 회전 이동 */
     const chained = (i: number): boolean => i > a && i < b && moving(i) && moving(i - 1) && seg.slot[i] === seg.slot[i - 1]
@@ -422,16 +434,31 @@ export class LatheMeshStock {
       keys.push(`${seg.slot[i]}|${seg.color[i]}|${seg.rapid[i]}|${turned}`);
     }
     let most = 0;
-    for (const [s, e] of mergeCollinear(seg.p0, seg.p1, a, b, keys)) {
+    let groups = mergeCollinear(seg.p0, seg.p1, a, b, keys);
+    const thin = pathTolerance(this.resolution);
+    // 이어진 원호·회전 절삭을 형상 오차 안에서 더 긴 이동으로 합친다(급속은 그대로)
+    if (thin > 0) {
+      groups = thinPath(seg.p0, seg.p1, groups, (i) => (seg.rapid[i] ? '' : `${seg.slot[i]}|${seg.color[i]}|${moving(i)}`), thin,
+        A0, A1, Math.min(this.rMax, Math.max(0, ...p.millTools.map((t) => t?.cutLength ?? 0))));
+    }
+    for (const [s, e] of groups) {
       const shape = p.millTools[seg.slot[s]!] ?? null;
       if (!shape) continue;
       let solid = this.solids.get(shape);
-      if (!solid) { solid = new ToolSolid(this.m, shape, Math.max(shape.cutLength, 1e-3)); this.solids.set(shape, solid); }
+      if (!solid) { solid = new ToolSolid(this.m, shape, Math.max(shape.cutLength, 1e-3), this.resolution); this.solids.set(shape, solid); }
       let parts = moving(s)
-        ? this.rotateParts(solid, vec(seg.p0, s), vec(seg.p1, s), vec(A0, s), vec(A1, s), !chained(s), !chained(s + 1))
+        ? this.rotateParts(solid, vec(seg.p0, s), vec(seg.p1, e - 1), vec(A0, s), vec(A1, e - 1), !chained(s), !chained(e))
         : [this.pose(solid, vec(seg.p0, s), vec(seg.p1, e - 1), vec(A0, s))];
-      if (seg.rapid[s]) parts = this.rapidParts(parts, () => { for (let i = s; i < e; i++) this.warn(p, i); });
+      if (seg.rapid[s]) {
+        parts = this.rapidParts(parts, (volumes) => {
+          if (this.part.n > 1) {
+            const src = Array.from(seg.src.subarray(s, e)).filter((v) => v >= 0);
+            for (const [k, v] of volumes) this.rapidHits.set(`${s}|${k}`, { src, v });
+          } else if (Math.max(...volumes.values()) > MILL_RAPID_MIN_VOLUME) for (let i = s; i < e; i++) this.warn(p, i);
+        });
+      }
       for (const part of parts) {
+        if (!part) continue;
         const hits = part.m.isEmpty() ? [] : this.tilesHit(part.box);
         if (!hits.length) { part.m.delete(); continue; }
         const it: Sweep = { m: part.m.asOriginal(), box: part.box };
@@ -443,7 +470,7 @@ export class LatheMeshStock {
       if (most >= MILL_FLUSH) { this.flushMill(); most = 0; }
     }
     this.flushMill();
-    if (this.tileVolume() < before - MESH_RAPID_EPS) this.milled = true;
+    if (before !== null && this.tileVolume() < before - MESH_RAPID_EPS) this.milled = true;
   }
 
   /** [from, to) 선분을 순서대로 깎는다 */
@@ -493,7 +520,7 @@ export class LatheMeshStock {
     const order = Array.from(z, (_, i) => i).sort((x, y) => z[x]! - z[y]!);
     const zs = Float64Array.from(order, (i) => z[i]!);
     const best = new Float64Array(r.length).fill(Infinity), out = new Int32Array(r.length).fill(UNCUT);
-    const tol = 4 * MESH_CHORD_TOL;
+    const tol = 4 * this.resolution;
     for (let q = 0; q < count; q++) {
       const r1 = e[q * 4]!, z1 = e[q * 4 + 1]!, r2 = e[q * 4 + 2]!, z2 = e[q * 4 + 3]!;
       const end = lowerBound(zs, Math.max(z1, z2) + tol);
@@ -507,6 +534,7 @@ export class LatheMeshStock {
 
   // ---------------------------------------------------------------- 표시 메쉬
   buildMesh(colorOf: (id: number) => readonly [number, number, number], section: SectionMode = '3q'): LatheMeshData {
+    if (!this.tiles && this.part.i > 0) return { positions: new Float32Array(0), colors: new Float32Array(0), indices: new Uint32Array(0), edges: new Float32Array(0) };
     const rgbOf = (c: number): readonly [number, number, number] => (c === UNCUT ? DEFAULT_STOCK_COLOR : colorOf(c));
     return this.tiles ? this.milledMesh(rgbOf, section) : this.turnedMesh(rgbOf, section);
   }
@@ -626,18 +654,30 @@ export class LatheMeshStock {
       if (i + 4 < this.tiles!.length) pairs.push([i, i + 4, 1, 0, this.slabZ[(i >> 2) + 1]!]);
       if (i % 4 === 0) pairs.push([i, i + 1, 3, 3, 0], [i + 2, i + 3, 3, 3, 0], [i, i + 3, 2, 2, 0], [i + 1, i + 2, 2, 2, 0]);
     });
+    const walls: SeamWall[] = [];
+    const milledColor = (i: number): readonly [number, number, number] => {
+      let best = UNCUT, most = 0;
+      for (const [c, k] of milledCount[i]!) if (k > most) { best = c; most = k; }
+      return rgbOf(best);
+    };
     for (const [i, j, si, sj, at] of pairs) {
       if (!visible(i) || !visible(j)) continue;                            // 떼어 낸 조각 쪽은 단면으로 이미 그렸다
+      if (this.owns(i) !== this.owns(j)) {                                 // 이웃을 다른 스레드가 맡았다 — 화면 층이 비교한다
+        const [own, side] = this.owns(i) ? [i, si] as const : [j, sj] as const;
+        const [u, w] = SEAM_AXES[side]!, n = 3 - u - w, wall: number[] = [];
+        for (const t of seams[own]![side]!) for (const q of t) { const p = [0, 0, 0]; p[u] = q[0]; p[w] = q[1]; p[n] = at; wall.push(p[0]!, p[1]!, p[2]!); }
+        walls.push({ key: `${i}|${j}|${si}`, moments: flatMoments(seams[own]![side]!), positions: Float32Array.from(wall), milled: milledColor(own), shade: MESH_SHADE_MIN + (1 - MESH_SHADE_MIN) * Math.abs([lx, ly, lz][n]!) });
+        continue;
+      }
+      if (!this.owns(i)) continue;
       const a = seams[i]![si]!, b = seams[j]![sj]!, ma = flatMoments(a), mb = flatMoments(b);
-      if (Math.abs(ma[0] - mb[0]) < SEAM_AREA_MIN && Math.abs(ma[1] - mb[1]) < 0.1 && Math.abs(ma[2] - mb[2]) < 0.1) continue;
+      if (sameSeam(ma, mb)) continue;
       const ca = this.m.CrossSection.nonZero(a), cb = this.m.CrossSection.nonZero(b);
       const [u, w] = SEAM_AXES[si]!, n = 3 - u - w;
       for (const [mine, theirs, other] of [[ca, cb, j], [cb, ca, i]] as const) {
         const left = mine.subtract(theirs);
         if (left.area() >= SEAM_AREA_MIN) {
-          let best = UNCUT, most = 0;
-          for (const [c, k] of milledCount[other]!) if (k > most) { best = c; most = k; }
-          const rgb = rgbOf(best), shade = MESH_SHADE_MIN + (1 - MESH_SHADE_MIN) * Math.abs([lx, ly, lz][n]!);
+          const rgb = milledColor(other), shade = MESH_SHADE_MIN + (1 - MESH_SHADE_MIN) * Math.abs([lx, ly, lz][n]!);
           const polys = left.toPolygons(), pts = polys.flat();
           for (const t of this.m.triangulate(polys)) for (const k of t) {
             const p = [0, 0, 0]; p[u] = pts[k]![0]; p[w] = pts[k]![1]; p[n] = at;
@@ -650,19 +690,24 @@ export class LatheMeshStock {
     }
     const indices = new Uint32Array(pos.length / 3);
     for (let i = 0; i < indices.length; i++) indices[i] = i;
-    return { positions: Float32Array.from(pos), colors: Float32Array.from(col), indices, edges: limitLines(lines) };
+    return { positions: Float32Array.from(pos), colors: Float32Array.from(col), indices, edges: limitLines(lines), walls };
   }
 
-  /** STL 용 — 단면 보기와 상관없는 전체 형상(닫힌 솔리드 하나) */
-  solidMesh(): { positions: Float32Array; indices: Uint32Array } {
+  /** STL 용 — 단면 보기와 상관없는 전체 형상(닫힌 솔리드 하나). others: 다른 스레드가 맡은 조각들의 같은 결과 */
+  solidMesh(others: readonly { positions: Float32Array; indices: Uint32Array }[] = []): { positions: Float32Array; indices: Uint32Array } {
     this.flushTurn();
     let whole: MManifold;
     if (!this.tiles) {
-      if (this.section.isEmpty()) return { positions: new Float32Array(0), indices: new Uint32Array(0) };
+      if (this.section.isEmpty() || this.part.i > 0) return { positions: new Float32Array(0), indices: new Uint32Array(0) };
       const r = this.section.revolve(this.nTheta);
       whole = r.transform(SECTOR_MATRIX[0]!);
       r.delete();
-    } else { this.syncTiles(); whole = this.m.Manifold.union(this.tiles); }
+    } else {
+      this.syncTiles();
+      const more = others.filter((o) => o.indices.length).map((o) => new this.m.Manifold(new this.m.Mesh({ numProp: 3, vertProperties: o.positions, triVerts: o.indices })));
+      whole = this.m.Manifold.union([...this.tiles, ...more]);
+      for (const o of more) o.delete();
+    }
     const mesh = whole.getMesh();
     whole.delete();
     const np = mesh.numProp, n = mesh.vertProperties.length / np;
@@ -684,6 +729,9 @@ function flatMoments(tris: Pt[][]): V3 {
   }
   return out;
 }
+
+/** 두 조각의 경계면이 같은가(넓이와 1차 모멘트) */
+export const sameSeam = (a: V3, b: V3): boolean => Math.abs(a[0] - b[0]) < SEAM_AREA_MIN && Math.abs(a[1] - b[1]) < 0.1 && Math.abs(a[2] - b[2]) < 0.1;
 
 function unitLight(): V3 { const l = Math.hypot(...MESH_LIGHT); return [MESH_LIGHT[0] / l, MESH_LIGHT[1] / l, MESH_LIGHT[2] / l]; }
 

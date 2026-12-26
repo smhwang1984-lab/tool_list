@@ -2540,8 +2540,8 @@ SIM_RES_GPU_KEYS = ('gpu:auto', 'gpu:2048', 'gpu:4096', 'gpu:8192', 'gpu:max')
 SIM_RES_GROUP_CPU = '기본 엔진 · CPU'
 SIM_RES_GROUP_GPU = '고해상도 엔진 · GPU'
 # v2.9.0 초고정밀 엔진(nc_sim_mesh.MeshStock): 격자 없이 솔리드 불리언(오픈소스 Manifold)으로 깎는다.
-# 기존 두 엔진은 그대로 두고 묶음 하나를 더 붙인다. 저장 키는 'mesh:ultra'.
-SIM_RES_MESH_KEYS = (nc_sim_mesh.ENGINE_KEY,)
+# 기존 두 엔진은 그대로 두고 묶음 하나를 더 붙인다. 저장 키는 'mesh:ultra'(0.005 mm), v3.1.0부터 'mesh:0.01', 'mesh:0.1'.
+SIM_RES_MESH_KEYS = tuple(nc_sim_mesh.ENGINE_TOLS)
 SIM_RES_GROUP_MESH = '초고정밀 엔진 · 솔리드'
 # v3.0.0 선반 소재 창: 기본 엔진과 초고정밀(솔리드) 두 묶음. 선삭은 단면 계산이라 GPU 묶음이 없다.
 LATHE_RES_CPU_KEYS = ('자동', '0.02', '0.05', '0.1', '0.2')
@@ -2563,8 +2563,8 @@ def sim_resolution_label(key):
         return '자동 (그래픽 메모리에 맞춤)'
     if key == 'gpu:max':
         return '최고 (CAM 수준 · 목표 0.01 mm)'
-    if key == nc_sim_mesh.ENGINE_KEY:
-        return '초고정밀 (솔리드 · 오차 %.3g mm)' % nc_sim_mesh.MESH_CHORD_TOL
+    if key in SIM_RES_MESH_KEYS:
+        return '초고정밀 (솔리드 · 오차 %.3g mm)' % nc_sim_mesh.engine_tolerance(key)
     if key.startswith('gpu:'):
         return '%s 칸' % key[4:]
     return '%s mm' % key
@@ -3045,8 +3045,9 @@ class StockDialog(QDialog):
             if not mesh_ok:
                 model.item(combo.count() - 1).setEnabled(False)
         mesh_tip = ('초고정밀 엔진(솔리드): 격자 없이 공구가 쓸고 간 입체를 소재에서 빼는 방식(오픈소스 Manifold)입니다.\n'
-                    '상용 CAM 검증 프로그램처럼 벽·모서리·스캘럽이 셀 크기와 상관없이 정확합니다(공구 형상 오차 %.3g mm).\n'
-                    '이동이 많은 프로그램은 계산이 수 분 걸릴 수 있습니다.' % nc_sim_mesh.MESH_CHORD_TOL
+                    '상용 CAM 검증 프로그램처럼 벽·모서리·스캘럽이 셀 크기와 상관없이 정확합니다.\n'
+                    '형상 오차는 0.005 / 0.01 / 0.1 mm 중에서 고르고, 값이 클수록 빨리 끝납니다.\n'
+                    '이동이 많은 프로그램은 계산이 수 분 걸릴 수 있습니다.'
                     if mesh_ok else '초고정밀 엔진(솔리드): 지금은 쓸 수 없습니다 — %s.' % nc_sim_mesh.unavailable_reason())
         combo.setToolTip('기본 엔진(CPU): 셀 크기(mm)로 고릅니다. 지금 쓰는 방식입니다.\n' + gpu_tip + '\n' + mesh_tip)
         self._set_resolution_key('자동')
@@ -3414,8 +3415,9 @@ class LatheStockDialog(QDialog):
             combo.addItem(sim_resolution_label(key), key)
             if not mesh_ok:
                 model.item(combo.count() - 1).setEnabled(False)
-        mesh_tip = ('초고정밀 엔진(솔리드): 격자 없이 단면과 입체에서 공구가 지나간 부분을 정확히 뺍니다(형상 오차 %.3g mm).\n'
-                    '턴밀 이동이 많은 프로그램은 계산이 수 분 걸릴 수 있습니다.' % nc_sim_mesh.MESH_CHORD_TOL
+        mesh_tip = ('초고정밀 엔진(솔리드): 격자 없이 단면과 입체에서 공구가 지나간 부분을 정확히 뺍니다.\n'
+                    '형상 오차는 0.005 / 0.01 / 0.1 mm 중에서 고르고, 값이 클수록 빨리 끝납니다.\n'
+                    '턴밀 이동이 많은 프로그램은 계산이 수 분 걸릴 수 있습니다.'
                     if mesh_ok else '초고정밀 엔진(솔리드): 지금은 쓸 수 없습니다 — %s.' % nc_sim_mesh.unavailable_reason())
         combo.setToolTip('기본 엔진(CPU): 셀 크기(mm)로 고릅니다.\n' + mesh_tip)
         self._set_resolution_key('자동')
@@ -4884,7 +4886,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         try:
             if getattr(stock, 'engine_name', None) == 'mesh':
                 return '엔진 초고정밀(솔리드) · 공구 형상 오차 %.3g mm · 삼각형 %s개' % (
-                    nc_sim_mesh.MESH_CHORD_TOL, format(stock.triangle_count(), ','))
+                    stock.tol, format(stock.triangle_count(), ','))
             if getattr(stock, 'is_lathe', False):
                 lathe = getattr(stock, 'lathe', stock)
                 text = '엔진 CPU · 단면 셀 %.4g mm · %d x %d 칸' % (lathe.resolution, lathe.nz, lathe.nr)
@@ -4944,7 +4946,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                 bounds = spec.bounds()
             else:
                 self.sim_zoom_region = {'X': tuple(bounds['X']), 'Y': tuple(bounds['Y'])}
-        use_mesh = resolution == nc_sim_mesh.ENGINE_KEY
+        mesh_tol = nc_sim_mesh.engine_tolerance(resolution)
+        use_mesh = mesh_tol is not None
         if use_mesh and (zoom_region is not None or not mesh_engine_available()):
             use_mesh = False
             resolution = None           # 초고정밀을 못 쓰면 기본 엔진 자동으로
@@ -4952,8 +4955,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             # v2.9.0 초고정밀 엔진 — 3축·경사면·5축 모두 같은 솔리드 엔진. 3축 프로그램은 Z-map처럼
             # 공구 위쪽(생크)도 깎고, 경사면/5축 프로그램은 복셀 엔진처럼 날장(FL)까지만 깎는다.
             self.sim_zoom_region = None
-            self.sim_resolution = nc_sim_mesh.MESH_CHORD_TOL
-            self.sim_stock = nc_sim_mesh.MeshStock(bounds, tall_tools=(self.sim_engine != '3d'))
+            self.sim_resolution = mesh_tol
+            self.sim_stock = nc_sim_mesh.MeshStock(bounds, tall_tools=(self.sim_engine != '3d'), tol=mesh_tol)
         elif self.sim_engine == '3d':
             # 경사면/5축 이동이 있는 프로그램 — 3D 복셀 소재. numba가 없으면(배포 exe)
             # 계산이 수십 배 느리므로 자동 해상도를 거칠게 잡는다.
@@ -5466,7 +5469,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             # 프로그램·툴리스트가 바뀌어 턴밀 유무가 달라졌다 — 같은 소재 사양으로 알맞은 소재를 다시 만든다
             # (그대로 두면 턴밀 선분이 축대칭 엔진으로 들어가 축 둘레를 통째로 깎는다)
             # 고른 엔진(솔리드)도 그대로 이어 쓴다 — sim_resolution은 숫자라 엔진을 모른다
-            resolution = (nc_sim_mesh.ENGINE_KEY if getattr(stock, 'engine_name', None) == 'mesh'
+            resolution = (nc_sim_mesh.engine_key(stock.tol) if getattr(stock, 'engine_name', None) == 'mesh'
                           else self.sim_resolution)
             self._apply_lathe_stock_spec(self.sim_stock_spec, resolution, self.sim_enabled)
 
@@ -5507,13 +5510,14 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self.sim_stock_spec = spec
         bounds = spec.bounds()
         safe = self._sim_light()
-        use_mesh = resolution == nc_sim_mesh.ENGINE_KEY and mesh_engine_available()
+        mesh_tol = nc_sim_mesh.engine_tolerance(resolution)
+        use_mesh = mesh_tol is not None and mesh_engine_available()
         if resolution in (None, 'auto') or isinstance(resolution, str) and resolution in SIM_RES_MESH_KEYS:
             resolution = nc_lathe_sim.auto_resolution(bounds, safe_mode=safe)
-        self.sim_resolution = nc_sim_mesh.MESH_CHORD_TOL if use_mesh else float(resolution)
+        self.sim_resolution = mesh_tol if use_mesh else float(resolution)
         if use_mesh:
             # v3.0.0 초고정밀 엔진 — 선삭은 단면 다각형, 턴밀은 솔리드에서 뺀다
-            self.sim_stock = nc_lathe_mesh.LatheMeshStock(bounds, turnmill=self.sim_engine == 'lathe3d')
+            self.sim_stock = nc_lathe_mesh.LatheMeshStock(bounds, turnmill=self.sim_engine == 'lathe3d', tol=mesh_tol)
         elif self.sim_engine == 'lathe3d':
             voxel_res = nc_lathe_sim.turnmill_voxel_resolution(
                 bounds, safe_mode=safe, numba_ok=nc_sim.numba_available())

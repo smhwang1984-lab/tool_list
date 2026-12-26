@@ -15,7 +15,10 @@ export const RES_GROUP_CPU = '기본 엔진 · CPU';
 export const RES_GROUP_GPU = '고해상도 엔진 · GPU';
 // v2.3.0(원본 v2.9.0): 초고정밀 엔진(sim/meshStock.ts) — 격자 없이 솔리드 불리언(오픈소스 Manifold, WebAssembly)으로 깎는다.
 // 기존 두 엔진은 그대로 두고 묶음 하나를 더 붙인다. 라이브러리는 처음 고를 때 계산 스레드가 불러온다(못 부르면 기본 엔진).
-export const RES_MESH_KEYS = ['mesh:ultra'] as const;
+// v2.5.0(원본 v3.1.0): 형상 오차를 0.005 / 0.01 / 0.1 mm 중에서 고른다. 방식은 같고, 값이 클수록 빨리 끝난다.
+export const RES_MESH_KEYS = ['mesh:ultra', 'mesh:0.01', 'mesh:0.1'] as const;
+/** 솔리드 엔진 키의 형상 오차(mm) — 원본 nc_sim_mesh.ENGINE_TOLS */
+export const meshTolOf = (key: string): number => (key === 'mesh:ultra' ? 0.005 : parseFloat(key.slice(5)) || 0.005);
 export const RES_GROUP_MESH = '초고정밀 엔진 · 솔리드';
 
 /** 원본 v3.0.0 선반 소재 창: 기본 엔진과 초고정밀(솔리드) 두 묶음. 선삭은 단면 계산이라 GPU 묶음이 없다. */
@@ -31,7 +34,7 @@ export function resolutionLabel(key: string): string {
   if (key === '자동') return '자동';
   if (key === 'gpu:auto') return '자동 (그래픽 메모리에 맞춤)';
   if (key === 'gpu:max') return '최고 (CAM 수준 · 목표 0.01 mm)';
-  if (key === 'mesh:ultra') return '초고정밀 (솔리드 · 오차 0.005 mm)';
+  if (key.startsWith('mesh:')) return `초고정밀 (솔리드 · 오차 ${meshTolOf(key)} mm)`;
   if (key.startsWith('gpu:')) return `${key.slice(4)} 칸`;
   return `${key} mm`;
 }
@@ -45,11 +48,11 @@ export function normalizeResolutionKey(key: unknown, gpuAvailable: boolean = gpu
   return '자동';
 }
 
-export type ResolutionChoice = { engine: 'cpu'; value: number | null } | { engine: 'gpu'; value: number | null; max?: boolean } | { engine: 'mesh'; value: null };
+export type ResolutionChoice = { engine: 'cpu'; value: number | null } | { engine: 'gpu'; value: number | null; max?: boolean } | { engine: 'mesh'; value: number };
 
 /** 키 → 엔진과 값. cpu의 값은 셀 크기(mm, 자동이면 null), gpu의 값은 긴 변 칸 수(자동이면 null). */
 export function resolutionChoice(key: string): ResolutionChoice {
-  if (key.startsWith('mesh:')) return { engine: 'mesh', value: null };
+  if (key.startsWith('mesh:')) return { engine: 'mesh', value: meshTolOf(key) };
   if (key.startsWith('gpu:')) {
     const tail = key.slice(4);
     if (tail === 'max') return { engine: 'gpu', value: null, max: true };
@@ -58,11 +61,11 @@ export function resolutionChoice(key: string): ResolutionChoice {
   return { engine: 'cpu', value: key === '자동' ? null : parseFloat(key) };
 }
 
-/** 소재 계산에 넘기는 해상도: 숫자 = CPU 셀 크기(mm), null = CPU 자동, { gpu } = 고해상도 엔진(긴 변 칸 수, null이면 자동) */
-export type SimResolution = number | null | { gpu: number | null; max?: boolean } | { mesh: true };
+/** 소재 계산에 넘기는 해상도: 숫자 = CPU 셀 크기(mm), null = CPU 자동, { gpu } = 고해상도 엔진(긴 변 칸 수, null이면 자동), { mesh } = 초고정밀(형상 오차 mm) */
+export type SimResolution = number | null | { gpu: number | null; max?: boolean } | { mesh: number };
 
 export function simResolutionOf(key: string): SimResolution {
   const c = resolutionChoice(key);
-  if (c.engine === 'mesh') return { mesh: true };
+  if (c.engine === 'mesh') return { mesh: c.value };
   return c.engine === 'gpu' ? (c.max ? { gpu: null, max: true } : { gpu: c.value }) : c.value;
 }
