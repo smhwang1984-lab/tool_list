@@ -56,8 +56,8 @@ export interface SimLayer {
   setLive(on: boolean): void;
   /** 선반 소재 단면: 3/4 · 1/2 · 원통(전체) */
   setSection(m: SectionMode): void;
-  /** 지금 화면에 보이는 가공 형상을 바이너리 STL 로. 형상이 없으면 null */
-  exportStl(): Uint8Array | null;
+  /** 가공 형상을 바이너리 STL 로. 형상이 없으면 null. 선반 솔리드는 단면 보기와 상관없이 전체 형상이다 */
+  exportStl(): Promise<Uint8Array | null>;
   /** 목표 seq 까지 깎는다(null 이면 아무 것도 안 깎은 상태) */
   setTarget(seq: number | null, showProgress?: boolean): void;
   status(): SimStatus;
@@ -148,7 +148,11 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
     group.visible = true;
   };
 
+  const solidWait = new Map<number, (m: { positions: Float32Array | null; indices: Uint32Array | null }) => void>();
+  let solidId = 0;
+
   const onMessage = (m: OutMsg, from: 'cpu' | 'gpu'): void => {
+    if (m.t === 'solid') { solidWait.get(m.id)?.(m); solidWait.delete(m.id); return; }
     if ((from === 'gpu') !== useGpu) return;      // 지금 쓰지 않는 엔진의 늦은 메시지는 버린다
     if (m.t === 'progress') { onProgress(m.busy, m.pct); return; }
     remote = m.status;
@@ -258,7 +262,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       };
     },
     hasStock: () => canMake(program, bounds),
-    exportStl() {
+    async exportStl() {
       if (gpuStock && enabled && useGpu) {
         // GPU 상태를 읽어 와 기본 엔진과 같은 방식으로 메시로 만든다(STL은 표시보다 격자를 줄여 크기를 억제한다)
         (gpuStock as GpuZMapStock).sync();
@@ -266,6 +270,12 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
         return writeStlBinary(m.positions, m.indices);
       }
       if (!mesh || !enabled) return null;
+      if (remote.mesh && (program?.engine === 'lathe' || program?.engine === 'lathe3d')) {
+        // 화면 메쉬는 단면을 잘라 낸 것이라 계산 스레드에 닫힌 전체 형상을 따로 받는다
+        const id = ++solidId;
+        const s = await new Promise<{ positions: Float32Array | null; indices: Uint32Array | null }>((r) => { solidWait.set(id, r); send({ t: 'solid', id }); });
+        return s.positions?.length && s.indices ? writeStlBinary(s.positions, s.indices) : null;
+      }
       const pos = mesh.geometry.getAttribute('position');
       const idx = mesh.geometry.getIndex();
       if (!idx) return null;

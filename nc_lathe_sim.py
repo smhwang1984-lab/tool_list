@@ -50,11 +50,13 @@ class LatheTool:
     """선반 공구 하나 — poly: (K, 2) 반시계 볼록 다각형 [z, r], 프로그램 좌표점이 원점."""
 
     def __init__(self, poly, name='', kind='', thread_angle=None, internal=False, notes=(),
-                 mill_shape=None):
+                 mill_shape=None, solid_poly=None):
         # poly: 선삭(축대칭) 단면 — 페이스커터처럼 선삭으로는 못 쓰는 공구는 None
         # mill_shape: 턴밀(3D)용 nc_sim.ToolShape — 드릴·엔드밀·페이스커터만
         self.poly = None if poly is None else np.ascontiguousarray(poly, dtype=np.float64)
         self.mill_shape = mill_shape
+        # solid_poly: 솔리드 엔진(nc_lathe_mesh)용 단면 — 둥근 부분을 더 잘게 나눈 것(v3.0.0). 격자 엔진은 poly만 쓴다.
+        self.solid_poly = self.poly if solid_poly is None else np.ascontiguousarray(solid_poly, dtype=np.float64)
         self.name = name
         self.kind = kind
         self.thread_angle = thread_angle          # 도(나사 공구만)
@@ -110,10 +112,19 @@ _SHAPE_INTERIORS = {
 _TIP_FLIPS = {'3': (1, 1), '2': (-1, 1), '4': (1, -1), '1': (-1, -1), '9': (1, 1)}
 
 
-def insert_polygon(geometry, tip=None):
+def _arc_divisions(radius, span_deg, arc_tol, default):
+    """반지름 radius, 각도 span_deg 호의 분할 수. arc_tol(현 오차)이 없으면 default 그대로."""
+    if arc_tol is None or radius <= arc_tol:
+        return default
+    step = 2.0 * math.degrees(math.acos(1.0 - arc_tol / radius))
+    return max(default, int(math.ceil(span_deg / step)))
+
+
+def insert_polygon(geometry, tip=None, arc_tol=None):
     """선삭 인서트 단면 다각형. 기준 방향 = 인선 3(좌하: 노즈가 -Z, -X쪽, 척 쪽으로 깎는 외경 우수 공구),
     나머지 인선은 z/r를 뒤집어 만든다. 프로그램 좌표점 = 가상 인선(노즈 원의 X·Z 접선 교점),
     인선 9는 노즈 원 중심.
+    arc_tol: 둥근 부분의 허용 현 오차(mm). None이면 격자 엔진의 기본 분할.
     돌려줌: (poly, 사용한 인선 문자열). 만들 수 없으면 ToolShapeError."""
     shape = geometry.get('shape')
     if not shape:
@@ -126,7 +137,7 @@ def insert_polygon(geometry, tip=None):
         radius = (geometry.get('ic') or 0.0) / 2.0
         if radius <= 0:
             raise ToolShapeError('원형 인서트의 지름을 모름')
-        angles = np.linspace(0.0, 2.0 * math.pi, 41)[:-1]
+        angles = np.linspace(0.0, 2.0 * math.pi, _arc_divisions(radius, 360.0, arc_tol, 40) + 1)[:-1]
         circle = np.column_stack([radius * np.cos(angles), radius * np.sin(angles)])
         ref = np.zeros(2) if tip == '9' else np.array([-radius, -radius])
         poly = circle - ref
@@ -147,7 +158,7 @@ def insert_polygon(geometry, tip=None):
         dist = nose / math.sin(half)
         cz, cr = dist * math.cos(bis), dist * math.sin(bis)
         span = 180.0 - alpha
-        n_arc = max(2, int(math.ceil(span / 10.0)))
+        n_arc = _arc_divisions(nose, span, arc_tol, max(2, int(math.ceil(span / 10.0))))
         phis = np.radians(np.linspace(theta1 + 90.0, theta2 + 270.0, n_arc + 1))
         arc = [(cz + nose * math.cos(p), cr + nose * math.sin(p)) for p in phis]
         poly = np.array(arc + verts[1:], dtype=np.float64)
@@ -160,9 +171,10 @@ def insert_polygon(geometry, tip=None):
 
 
 def _rect_polygon(z_lo, z_hi, r_lo, r_hi, corner_r, round_low_r=True, round_high_r=False,
-                  round_low_z=False, round_high_z=False):
+                  round_low_z=False, round_high_z=False, arc_tol=None):
     """축 정렬 직사각형(선택한 모서리를 둥글림). 반시계 다각형."""
-    def arc(cz, cr, a0, a1, n=5):
+    def arc(cz, cr, a0, a1):
+        n = _arc_divisions(corner_r, 90.0, arc_tol, 4) + 1
         return [(cz + corner_r * math.cos(math.radians(a)), cr + corner_r * math.sin(math.radians(a)))
                 for a in np.linspace(a0, a1, n)]
     R = max(0.0, min(corner_r, (z_hi - z_lo) / 2.0, (r_hi - r_lo) / 2.0))
@@ -176,7 +188,7 @@ def _rect_polygon(z_lo, z_hi, r_lo, r_hi, corner_r, round_low_r=True, round_high
     return np.array(pts, dtype=np.float64)
 
 
-def groove_polygon(geometry, tip=None):
+def groove_polygon(geometry, tip=None, arc_tol=None):
     """홈·절단 공구: 폭 T 직사각형, 끝 모서리에 코너 R. 외경/절단 = 블레이드 끝이 -r쪽(홀더는 +r),
     내경홈 = 끝이 +r쪽, 정면홈 = 끝이 -z쪽(폭이 r 방향). 기준 모서리는 인선으로 고른다:
     외경 3 좌(-z) / 2 우(+z) / 9 중심, 내경 4 좌 / 1 우 / 9, 정면 4 바깥(+r) / 3 안쪽(-r) / 9."""
@@ -192,7 +204,7 @@ def groove_polygon(geometry, tip=None):
         r_lo, r_hi = {'4': (-width, 0.0), '3': (0.0, width), '9': (-width / 2.0, width / 2.0)}[tip]
         # 끝(z=0, -z쪽) 두 모서리를 둥글림, 홀더 쪽(+z)으로 reach
         return _rect_polygon(0.0, reach, r_lo, r_hi, corner, round_low_r=True, round_high_r=True,
-                             round_low_z=True, round_high_z=False), tip
+                             round_low_z=True, round_high_z=False, arc_tol=arc_tol), tip
     internal = kind == '내경홈'
     allowed = ('4', '1', '9') if internal else ('3', '2', '9')
     tip = tip if tip in allowed else allowed[0]
@@ -200,9 +212,9 @@ def groove_polygon(geometry, tip=None):
                   '9': (-width / 2.0, width / 2.0)}[tip]
     if internal:
         return _rect_polygon(z_lo, z_hi, -reach, 0.0, corner, round_low_r=False, round_high_r=True,
-                             round_low_z=True, round_high_z=True), tip
+                             round_low_z=True, round_high_z=True, arc_tol=arc_tol), tip
     return _rect_polygon(z_lo, z_hi, 0.0, reach, corner, round_low_r=True, round_high_r=False,
-                         round_low_z=True, round_high_z=True), tip
+                         round_low_z=True, round_high_z=True, arc_tol=arc_tol), tip
 
 
 def _ensure_ccw_convex(pts):
@@ -283,15 +295,21 @@ _THREAD_KINDS = ('외경나사', '내경나사')
 _CENTER_KINDS = ('드릴', '엔드밀')
 
 
+SOLID_ARC_TOL = 0.005                 # 솔리드 엔진용 단면의 둥근 부분 현 오차(mm) — nc_sim_mesh.MESH_CHORD_TOL과 같다
+
+
 def tool_from_geometry(geometry, name=''):
     """v2.1.0 형상 맵의 한 항목 -> LatheTool. 만들 수 없으면 ToolShapeError(이유)."""
     kind = geometry.get('kind') or ''
     notes = []
     mill_shape = None
+    solid_poly = None
     if kind in _TURNING_KINDS:
         poly, tip = insert_polygon(geometry)
+        solid_poly, _tip = insert_polygon(geometry, arc_tol=SOLID_ARC_TOL)
     elif kind in _GROOVE_KINDS:
         poly, tip = groove_polygon(geometry)
+        solid_poly, _tip = groove_polygon(geometry, arc_tol=SOLID_ARC_TOL)
     elif kind in _THREAD_KINDS:
         poly, tip = thread_polygon(geometry)
     elif kind in _CENTER_KINDS:
@@ -306,7 +324,7 @@ def tool_from_geometry(geometry, name=''):
         raise ToolShapeError('공구 종류를 모름 — 툴리스트 종류 칸을 확인하세요')
     return LatheTool(poly, name=name, kind=kind,
                      thread_angle=geometry.get('thread_angle') if kind in _THREAD_KINDS else None,
-                     internal=(kind == '내경나사'), notes=notes, mill_shape=mill_shape)
+                     internal=(kind == '내경나사'), notes=notes, mill_shape=mill_shape, solid_poly=solid_poly)
 
 
 # --------------------------------------------------------------------------

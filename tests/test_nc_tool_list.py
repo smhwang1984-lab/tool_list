@@ -5005,6 +5005,7 @@ H90.
         """v2.2.2(사용자 요청 "C축 회전 급속을 직선 대신 원호로"): C만 도는 급속은 반경을 유지하는 원호,
         X와 C가 함께 바뀌면 반경이 선형으로 변하는 나선으로 그린다. v2.2.3: 절대 C는 롤오버(최단 경로) —
         C0 → C270은 -90°."""
+        from nc_viewer_widget import lathe_c_step_deg
         qapp = app.QApplication.instance() or app.QApplication([])
         viewer, original = self._lathe_viewer(qapp)
         source = """T0100
@@ -5028,7 +5029,9 @@ C270.
             self.assertAlmostEqual(radii[-1], 30.0, places=6)
             self.assertTrue(all(p['type'] == 'G01' for p in points if p['src_line'] == 3))
             short = line_points(points, 4)                                      # C0 → C270: 최단 -90°로 18점
-            self.assertEqual(len(short), 18)
+            step = lathe_c_step_deg([5.0, 0.0, 30.0], [5.0, 0.0, 30.0])      # v3.0.0: 절삭은 현 오차 0.005 mm
+            self.assertEqual(len(short), int(math.ceil(90.0 / step)))
+            self.assertLessEqual(30.0 * (1.0 - math.cos(math.radians(90.0 / len(short) / 2.0))), 0.005 + 1e-9)
             self.assertTrue(all(pt[1] <= 1e-9 for pt in short))                # +Y 쪽(반대 방향)으로 돌지 않는다
             self.assertEqual([round(v, 6) for v in short[-1]], [5.0, -30.0, 0.0])
         finally:
@@ -5039,6 +5042,7 @@ C270.
         """v2.2.3 실사례(TurnMill Test.nc 3·4공정): X·C 동시 윤곽 가공에서 C355.23 → C0. → C4.771처럼 0°를 건너
         이어지면 롤오버로 +4.77°만 돈다 — v2.2.2는 -355.23°(거의 한 바퀴) 역회전해 축 반대편을 가로질렀다.
         H(증분)는 지령 그대로(H-180. = -180°)."""
+        from nc_viewer_widget import lathe_c_step_deg
         qapp = app.QApplication.instance() or app.QApplication([])
         viewer, original = self._lathe_viewer(qapp)
         source = """T0300
@@ -5054,11 +5058,12 @@ H-180.
             points = viewer.tool_paths[list(viewer.tool_paths)[0]]
             for line in (4, 5):
                 pts = line_points(points, line)
-                self.assertEqual(len(pts), 1, '5° 미만 회전은 점 하나(최단 경로)')
+                self.assertLessEqual(len(pts), 3, '5° 미만 회전은 몇 점이면 된다(최단 경로, v3.0.0 현 오차 0.005 mm)')
             for line in (3, 4, 5):
                 for pt in line_points(points, line):
                     self.assertGreater(float((pt[1] ** 2 + pt[2] ** 2) ** 0.5), 42.0)   # 축 쪽으로 가로지르지 않는다
-            self.assertEqual(len(line_points(points, 6)), 36)                  # H-180. = 지령 그대로 180°
+            step = lathe_c_step_deg([5.0, 0.0, 84.354 / 2], [5.0, 0.0, 84.354 / 2])
+            self.assertEqual(len(line_points(points, 6)), int(math.ceil(180.0 / step)))      # H-180. = 지령 그대로 180°
         finally:
             self._restore(viewer, original, qapp)
 

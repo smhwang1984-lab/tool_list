@@ -1,0 +1,1 @@
+{"file": "sub_pg_test.nc", "line_count": 900, "engine": "lathe3d", "spec": {"diameter": 100.0, "length": 120.0, "front_z": 5.0, "bore": 0.0}, "segments": 2280, "cut_segments": 120, "n_theta": 224, "volume": 925359.7059999835, "thread_cut_count": 0, "rapid_warnings": [[26, 26]], "display_area": {"3q": 56470.045503905436, "half": 42614.73011196842, "full": 59226.66301160794}}

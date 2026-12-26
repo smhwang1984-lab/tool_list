@@ -57,6 +57,7 @@ import nc_sim
 import nc_sim3d
 import nc_sim_gpu
 import nc_sim_mesh
+import nc_lathe_mesh
 import nc_sim_surface
 import nc_lathe_sim
 import ui_icons
@@ -212,6 +213,8 @@ ARC_PLANE_AXES = {
 ARC_CHORD_TOLERANCE_MM = 0.05
 ARC_MIN_SEGMENTS = 6
 ARC_MAX_SEGMENTS = 720
+# v3.0.0: 선반 경로(원호 · C축 회전 절삭)는 솔리드 엔진의 형상 오차와 같은 0.005 mm로 나눈다. 밀링은 그대로다.
+LATHE_CHORD_TOLERANCE_MM = 0.005
 
 
 # v1.6.7: 장비 명칭 변경 — "5축 밀링" -> "5축 MCT", "2축 선반 ..." ->
@@ -303,7 +306,17 @@ def lathe_local_point(z_value, x_diameter, y_value=0.0):
     return [float(z_value), float(y_value or 0.0), float(x_diameter) / 2.0]
 
 
-LATHE_C_ARC_STEP_DEG = 5.0      # v2.2.2: C축 회전 이동을 원호로 그릴 때의 각도 간격
+LATHE_C_ARC_STEP_DEG = 5.0      # v2.2.2: C축 회전 이동을 원호로 그릴 때의 각도 간격(v3.0.0: 상한)
+
+
+def lathe_c_step_deg(start_local, end_local):
+    """v3.0.0: C축이 도는 절삭 이동의 각도 간격 — 현 오차가 LATHE_CHORD_TOLERANCE_MM 이하가 되게 한다.
+    반경은 시작·끝 중 큰 쪽. 급속(G00)은 형상을 만들지 않으므로 5도 간격을 그대로 쓴다."""
+    radius = max(float(np.hypot(start_local[1], start_local[2])), float(np.hypot(end_local[1], end_local[2])))
+    if radius <= LATHE_CHORD_TOLERANCE_MM:
+        return LATHE_C_ARC_STEP_DEG
+    step = float(np.degrees(2.0 * np.arccos(1.0 - LATHE_CHORD_TOLERANCE_MM / radius)))
+    return min(step, LATHE_C_ARC_STEP_DEG)
 
 
 def lathe_c_arc_points(start_local, end_local, start_c, end_c, step_deg=LATHE_C_ARC_STEP_DEG):
@@ -2500,6 +2513,9 @@ SIM_RES_GROUP_GPU = '고해상도 엔진 · GPU'
 # 기존 두 엔진은 그대로 두고 묶음 하나를 더 붙인다. 저장 키는 'mesh:ultra'.
 SIM_RES_MESH_KEYS = (nc_sim_mesh.ENGINE_KEY,)
 SIM_RES_GROUP_MESH = '초고정밀 엔진 · 솔리드'
+# v3.0.0 선반 소재 창: 기본 엔진과 초고정밀(솔리드) 두 묶음. 선삭은 단면 계산이라 GPU 묶음이 없다.
+LATHE_RES_CPU_KEYS = ('자동', '0.02', '0.05', '0.1', '0.2')
+LATHE_MESH_SLOW_MOVES = 3000          # 턴밀 이동이 이보다 많으면 초고정밀 계산이 오래 걸린다고 알린다
 
 
 def mesh_engine_available():
@@ -2534,6 +2550,14 @@ def normalize_resolution_key(key, gpu_available=None):
     if key in SIM_RES_GPU_KEYS and gpu_available:
         return key
     if key in SIM_RES_MESH_KEYS and mesh_engine_available():
+        return key
+    return '자동'
+
+
+def normalize_lathe_resolution_key(key):
+    """선반 소재 창의 저장값을 지금 쓸 수 있는 키로 바로잡는다(예전 값 '자동', '0.05' 등은 그대로 읽는다)."""
+    key = str(key) if key is not None else '자동'
+    if key in LATHE_RES_CPU_KEYS or (key in SIM_RES_MESH_KEYS and mesh_engine_available()):
         return key
     return '자동'
 
@@ -3210,7 +3234,6 @@ class StockDialog(QDialog):
 # 단면 보기를 정하고 [적용]으로 뷰어에 반영한다. 밀링 소재 설정과 따로 저장한다
 # (QSettings 그룹 'lathe_stock').
 class LatheStockDialog(QDialog):
-    _RESOLUTION_ITEMS = ['자동', '0.02', '0.05', '0.1', '0.2']
     _SETTINGS_GROUP = 'lathe_stock'
 
     def __init__(self, viewer, parent=None):
@@ -3259,7 +3282,8 @@ class LatheStockDialog(QDialog):
         res_bar = QHBoxLayout()
         res_bar.addWidget(QLabel('해상도'))
         self.resolution_combo = QComboBox()
-        self.resolution_combo.addItems(self._RESOLUTION_ITEMS)
+        self._fill_resolution_combo()
+        self.resolution_combo.currentIndexChanged.connect(self._on_resolution_changed)
         res_bar.addWidget(self.resolution_combo)
         res_bar.addSpacing(12)
         res_bar.addWidget(QLabel('품질'))
@@ -3301,6 +3325,9 @@ class LatheStockDialog(QDialog):
         layout.addWidget(self.rapid_button)
 
         button_bar = QHBoxLayout()
+        self.export_button = QPushButton('STL 내보내기...')
+        self.export_button.clicked.connect(self._export_stl)
+        button_bar.addWidget(self.export_button)
         button_bar.addStretch()
         self.apply_button = QPushButton('적용')
         self.apply_button.clicked.connect(self._apply)
@@ -3323,19 +3350,61 @@ class LatheStockDialog(QDialog):
     _show_rapid_list = StockDialog._show_rapid_list
     _decide_run_simulation = StockDialog._decide_run_simulation
     _on_toolpath_toggled = StockDialog._on_toolpath_toggled
-    refresh_status = StockDialog.refresh_status
-    _refresh_status = StockDialog.refresh_status
     refresh_from_viewer = StockDialog.refresh_from_viewer
+    _export_stl = StockDialog._export_stl
 
-    def _resolution_value(self):
-        # 선반 창은 해상도 묶음 없이 예전 목록 그대로다(고해상도 엔진은 3축 밀링 전용).
-        text = self.resolution_combo.currentText()
-        if text == '자동':
-            return None
-        try:
-            return float(text)
-        except ValueError:
-            return None
+    def refresh_status(self):
+        StockDialog.refresh_status(self)
+        moves = getattr(self.viewer, '_sim_turnmill_moves', 0)
+        if self._resolution_key() in SIM_RES_MESH_KEYS and moves > LATHE_MESH_SLOW_MOVES:
+            text = self.status_label.text()
+            hint = '턴밀 이동이 %s개라 초고정밀 계산이 수 분 걸릴 수 있습니다' % format(moves, ',')
+            self.status_label.setText(text + ' / ' + hint if text else hint)
+        solid = getattr(self.viewer.sim_stock, 'engine_name', None) == 'mesh'
+        self.export_button.setEnabled(solid)
+        self.export_button.setToolTip('' if solid else '초고정밀(솔리드)로 [적용]한 소재만 STL로 저장할 수 있습니다.')
+
+    _refresh_status = refresh_status
+
+    def _fill_resolution_combo(self):
+        """밀링 소재 창과 같은 묶음 머리글 목록(고해상도 GPU 묶음은 선반에 없다)."""
+        combo = self.resolution_combo
+        model = combo.model()
+
+        def add_header(text):
+            combo.addItem(text, None)
+            model.item(combo.count() - 1).setEnabled(False)
+
+        add_header(SIM_RES_GROUP_CPU)
+        for key in LATHE_RES_CPU_KEYS:
+            combo.addItem(sim_resolution_label(key), key)
+        mesh_ok = mesh_engine_available()
+        add_header(SIM_RES_GROUP_MESH + ('' if mesh_ok else ' — 사용할 수 없음'))
+        for key in SIM_RES_MESH_KEYS:
+            combo.addItem(sim_resolution_label(key), key)
+            if not mesh_ok:
+                model.item(combo.count() - 1).setEnabled(False)
+        mesh_tip = ('초고정밀 엔진(솔리드): 격자 없이 단면과 입체에서 공구가 지나간 부분을 정확히 뺍니다(형상 오차 %.3g mm).\n'
+                    '턴밀 이동이 많은 프로그램은 계산이 수 분 걸릴 수 있습니다.' % nc_sim_mesh.MESH_CHORD_TOL
+                    if mesh_ok else '초고정밀 엔진(솔리드): 지금은 쓸 수 없습니다 — %s.' % nc_sim_mesh.unavailable_reason())
+        combo.setToolTip('기본 엔진(CPU): 셀 크기(mm)로 고릅니다.\n' + mesh_tip)
+        self._set_resolution_key('자동')
+
+    def _resolution_key(self):
+        return normalize_lathe_resolution_key(self.resolution_combo.currentData())
+
+    def _set_resolution_key(self, key):
+        idx = self.resolution_combo.findData(normalize_lathe_resolution_key(key))
+        if idx >= 0:
+            self.resolution_combo.setCurrentIndex(idx)
+
+    def _on_resolution_changed(self, _index=None):
+        engine, _value = resolution_choice(self._resolution_key())
+        self.quality_combo.setEnabled(engine == 'cpu')      # 품질(빠름·정밀)은 기본 엔진에만 있다
+        if not self._updating:
+            self.refresh_status()
+
+    _resolution_value = StockDialog._resolution_value
 
     def _build_spec(self):
         d = {key: spin.value() for key, spin in self.dim_spins.items()}
@@ -3393,7 +3462,7 @@ class LatheStockDialog(QDialog):
         settings.beginGroup(self._SETTINGS_GROUP)
         for key, spin in self.dim_spins.items():
             settings.setValue(key, spin.value())
-        settings.setValue('resolution', self.resolution_combo.currentText())
+        settings.setValue('resolution', self._resolution_key())
         settings.setValue('enabled', self.enable_check.isChecked())
         settings.setValue('toolpath_visible', self.toolpath_check.isChecked())
         settings.setValue('color_mode', self.color_mode_combo.currentData())
@@ -3412,8 +3481,7 @@ class LatheStockDialog(QDialog):
                 except (TypeError, ValueError):
                     pass
         res_val = settings.value('resolution', None)
-        if res_val in self._RESOLUTION_ITEMS:
-            self.resolution_combo.setCurrentText(res_val)
+        self._set_resolution_key(res_val)
         enabled_val = settings.value('enabled', False)
         self.enable_check.setChecked(str(enabled_val).lower() in ('1', 'true'))
         mode_idx = self.color_mode_combo.findData(settings.value('color_mode', 'tool'))
@@ -4783,6 +4851,11 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             if getattr(stock, 'engine_name', None) == 'mesh':
                 return '엔진 초고정밀(솔리드) · 공구 형상 오차 %.3g mm · 삼각형 %s개' % (
                     nc_sim_mesh.MESH_CHORD_TOL, format(stock.triangle_count(), ','))
+            if getattr(stock, 'is_lathe', False):
+                lathe = getattr(stock, 'lathe', stock)
+                text = '엔진 CPU · 단면 셀 %.4g mm · %d x %d 칸' % (lathe.resolution, lathe.nz, lathe.nr)
+                voxel = getattr(stock, 'voxel_resolution', None)
+                return text + (' · 턴밀 복셀 %.3g mm' % voxel if voxel else '')
             if isinstance(stock, nc_sim_gpu.GpuZMapStock):
                 engine = 'GPU'
             elif hasattr(stock, 'nz'):
@@ -5358,7 +5431,10 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                 bool(getattr(stock, 'is_turnmill', False)) != (self.sim_engine == 'lathe3d'):
             # 프로그램·툴리스트가 바뀌어 턴밀 유무가 달라졌다 — 같은 소재 사양으로 알맞은 소재를 다시 만든다
             # (그대로 두면 턴밀 선분이 축대칭 엔진으로 들어가 축 둘레를 통째로 깎는다)
-            self._apply_lathe_stock_spec(self.sim_stock_spec, self.sim_resolution, self.sim_enabled)
+            # 고른 엔진(솔리드)도 그대로 이어 쓴다 — sim_resolution은 숫자라 엔진을 모른다
+            resolution = (nc_sim_mesh.ENGINE_KEY if getattr(stock, 'engine_name', None) == 'mesh'
+                          else self.sim_resolution)
+            self._apply_lathe_stock_spec(self.sim_stock_spec, resolution, self.sim_enabled)
 
     def _refresh_lathe_status_text(self):
         parts = []
@@ -5367,7 +5443,9 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                 '%s(%s)' % (no, reason) for no, reason in sorted(self._sim_lathe_excluded.items())))
         if self._sim_turnmill_moves:
             done = self._sim_turnmill_moves - self._sim_turnmill_skipped
-            if done > 0 and self.sim_engine == 'lathe3d':
+            if done > 0 and getattr(self.sim_stock, 'engine_name', None) == 'mesh':
+                text = '턴밀(M35) 이동 %d개 — 솔리드로 계산' % done
+            elif done > 0 and self.sim_engine == 'lathe3d':
                 voxel_res = getattr(self.sim_stock, 'voxel_resolution', None)
                 size = (' %.2fmm' % voxel_res) if voxel_res else ''
                 text = '턴밀(M35) 이동 %d개 — 3D 복셀%s로 계산(선삭 세부는 복셀 크기로 표시)' % (done, size)
@@ -5395,10 +5473,14 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self.sim_stock_spec = spec
         bounds = spec.bounds()
         safe = self._sim_light()
-        if resolution in (None, 'auto'):
+        use_mesh = resolution == nc_sim_mesh.ENGINE_KEY and mesh_engine_available()
+        if resolution in (None, 'auto') or isinstance(resolution, str) and resolution in SIM_RES_MESH_KEYS:
             resolution = nc_lathe_sim.auto_resolution(bounds, safe_mode=safe)
-        self.sim_resolution = float(resolution)
-        if self.sim_engine == 'lathe3d':
+        self.sim_resolution = nc_sim_mesh.MESH_CHORD_TOL if use_mesh else float(resolution)
+        if use_mesh:
+            # v3.0.0 초고정밀 엔진 — 선삭은 단면 다각형, 턴밀은 솔리드에서 뺀다
+            self.sim_stock = nc_lathe_mesh.LatheMeshStock(bounds, turnmill=self.sim_engine == 'lathe3d')
+        elif self.sim_engine == 'lathe3d':
             voxel_res = nc_lathe_sim.turnmill_voxel_resolution(
                 bounds, safe_mode=safe, numba_ok=nc_sim.numba_available())
             self.sim_stock = nc_lathe_sim.TurnMillStock(bounds, self.sim_resolution, voxel_res)
@@ -5760,8 +5842,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
 
     # -- STL 내보내기 ---------------------------------------------------------
     def export_stock_stl(self, path):
-        if getattr(self.sim_stock, 'is_lathe', False):
-            raise ValueError('선반 소재는 STL 내보내기를 지원하지 않습니다.')
+        if getattr(self.sim_stock, 'is_lathe', False) and getattr(self.sim_stock, 'engine_name', None) != 'mesh':
+            raise ValueError('선반 소재는 해상도를 초고정밀(솔리드)로 [적용]해야 STL로 내보낼 수 있습니다.')
         if self.sim_stock is None:
             raise ValueError('먼저 소재를 설정해야 합니다.')
         if self._sim_job is not None:
@@ -7470,7 +7552,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                         # 같은 방식).
                         local_arc_pts = self._arc_points(
                             line_upper, start_local, target_local, current_motion, "LATHE_G17",
-                            i_pattern, j_pattern, k_pattern, r_pattern,
+                            i_pattern, j_pattern, k_pattern, r_pattern, LATHE_CHORD_TOLERANCE_MM,
                         )
                         for local_pt in local_arc_pts:
                             self.tool_paths[current_tool].append({
@@ -7486,7 +7568,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                         plane_key = "LATHE_G17" if current_plane == "G17" else "LATHE_G19"
                         local_arc_pts = self._arc_points(
                             line_upper, start_local, target_local, current_motion, plane_key,
-                            i_pattern, j_pattern, k_pattern, r_pattern,
+                            i_pattern, j_pattern, k_pattern, r_pattern, LATHE_CHORD_TOLERANCE_MM,
                         )
                         for local_pt in local_arc_pts:
                             self.tool_paths[current_tool].append({
@@ -7503,7 +7585,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                         # 개입하지 않으므로 밀링 경로와는 무관하다.
                         arc_pts = self._arc_points(
                             line_upper, start_pt, target_pt, current_motion, "LATHE",
-                            i_pattern, j_pattern, k_pattern, r_pattern,
+                            i_pattern, j_pattern, k_pattern, r_pattern, LATHE_CHORD_TOLERANCE_MM,
                         )
                         for pt in arc_pts:
                             self.tool_paths[current_tool].append({
@@ -7535,8 +7617,10 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                     # 원호(X/Z가 함께 바뀌면 나선)로 그린다 — 직선이면 반경 방향으로 축을 가로지르는 경로가 되어
                     # 형상 시뮬레이션이 공구가 소재를 관통한 것으로 계산했다.
                     arc_end = lathe_c_rollover_end(start_cc, cc_deg) if c_absolute else cc_deg
-                    for arc_pt, arc_c in zip(lathe_c_arc_points(start_local, target_local, start_cc, arc_end),
-                                             lathe_c_arc_angles(start_cc, arc_end)):
+                    step_deg = (LATHE_C_ARC_STEP_DEG if current_motion == "G00"
+                                else lathe_c_step_deg(start_local, target_local))
+                    for arc_pt, arc_c in zip(lathe_c_arc_points(start_local, target_local, start_cc, arc_end, step_deg),
+                                             lathe_c_arc_angles(start_cc, arc_end, step_deg)):
                         self.tool_paths[current_tool].append({
                             "pt": arc_pt, "type": current_motion, "valid": True,
                             "src_line": idx, "seq": seq_pos, "c": arc_c,
@@ -7668,14 +7752,17 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self._elapsed_seq_keys = sorted(self.seq_to_elapsed_sec)
 
     def _arc_points(self, line_upper, start_pt, target_pt, current_motion, plane,
-                     i_pattern, j_pattern, k_pattern, r_pattern):
+                     i_pattern, j_pattern, k_pattern, r_pattern, tolerance=None):
         """Interpolate a G02/G03 arc in the given plane (G17/G18/G19).
 
         Returns points in the SAME coordinate space as start_pt/target_pt — the caller is
         responsible for rotating the result if it needs to live in a 4/5-axis rotated frame.
         The third (out-of-plane) axis is interpolated linearly, so this also covers helical
         moves that change Z (or the plane's equivalent) while arcing.
+        tolerance: 허용 현 오차(mm). None이면 밀링 기본값 ARC_CHORD_TOLERANCE_MM.
         """
+        if tolerance is None:
+            tolerance = ARC_CHORD_TOLERANCE_MM
         u_idx, v_idx, w_idx, u_letter, v_letter = ARC_PLANE_AXES.get(plane, ARC_PLANE_AXES["G17"])
         offset_patterns = {"i": i_pattern, "j": j_pattern, "k": k_pattern}
         u_match = offset_patterns[u_letter].search(line_upper)
@@ -7721,8 +7808,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         # Chord-error-based adaptive resolution: bigger arcs get finer angular steps so the
         # rendered chord never strays far from the true circle, small arcs get coarser steps
         # (clamped by ARC_MIN_SEGMENTS below) so point count stays bounded either way.
-        if radius > ARC_CHORD_TOLERANCE_MM:
-            max_step = 2 * np.arccos(max(-1.0, 1.0 - ARC_CHORD_TOLERANCE_MM / radius))
+        if radius > tolerance:
+            max_step = 2 * np.arccos(max(-1.0, 1.0 - tolerance / radius))
         else:
             max_step = np.pi / 6
         segments = int(np.ceil(abs(delta_angle) / max_step)) + 1 if max_step > 0 else ARC_MIN_SEGMENTS

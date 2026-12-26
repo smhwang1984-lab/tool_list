@@ -18,6 +18,14 @@ export const RES_GROUP_GPU = '고해상도 엔진 · GPU';
 export const RES_MESH_KEYS = ['mesh:ultra'] as const;
 export const RES_GROUP_MESH = '초고정밀 엔진 · 솔리드';
 
+/** 원본 v3.0.0 선반 소재 창: 기본 엔진과 초고정밀(솔리드) 두 묶음. 선삭은 단면 계산이라 GPU 묶음이 없다. */
+export const LATHE_RES_CPU_KEYS = ['자동', '0.02', '0.05', '0.1', '0.2'] as const;
+/** 턴밀 이동이 이보다 많으면 초고정밀 계산이 오래 걸린다고 알린다 */
+export const LATHE_MESH_SLOW_MOVES = 3000;
+export function normalizeLatheResolutionKey(key: unknown): string {
+  return typeof key === 'string' && [...LATHE_RES_CPU_KEYS, ...RES_MESH_KEYS].includes(key as never) ? key : '자동';
+}
+
 /** 목록에 보이는 글자 */
 export function resolutionLabel(key: string): string {
   if (key === '자동') return '자동';

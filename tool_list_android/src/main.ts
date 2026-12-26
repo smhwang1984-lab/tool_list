@@ -569,8 +569,8 @@ function mount(root: HTMLElement): void {
     filterPanel.setPgMatch(true);
   };
   btnStockClear.addEventListener('click', clearStock);
-  btnStl.addEventListener('click', () => {
-    const bytes = viewer?.exportStl();
+  btnStl.addEventListener('click', async () => {
+    const bytes = await viewer?.exportStl();
     if (!bytes) { toast('내보낼 가공 형상이 없습니다. 소재를 적용하고 가공 형상을 표시하세요.'); return; }
     void import('./platform/files').then(async ({ saveAs }) => {
       const saved = await saveAs('sumpath_shape.stl', bytes);

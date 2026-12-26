@@ -7,8 +7,8 @@ export const UNCUT = 255;
 export const LATHE_TARGET_CELLS = 2_000_000;
 const LATHE_MIN_RES = 0.02;
 const LATHE_MAX_RES = 0.25;
-const RAPID_HIT_MIN_AREA = 0.5;
-const CAP_COLOR: readonly [number, number, number] = [0.66, 0.74, 0.86];
+export const RAPID_HIT_MIN_AREA = 0.5;
+export const LATHE_CAP_COLOR: readonly [number, number, number] = [0.66, 0.74, 0.86];
 
 export interface LatheBounds { z: [number, number]; r: [number, number] }
 
@@ -284,7 +284,7 @@ export function buildLatheMesh(s: LatheStock, colorOf: (id: number) => readonly 
       const st = Math.sin(th), ct = Math.cos(th);
       for (const [za, zb, ra, rb] of quads) {
         const k = vi;
-        for (const [z, r] of [[za!, ra!], [zb!, ra!], [zb!, rb!], [za!, rb!]] as const) { positions.set([z, r * st, r * ct], vi * 3); colors.set(CAP_COLOR, vi * 3); vi++; }
+        for (const [z, r] of [[za!, ra!], [zb!, ra!], [zb!, rb!], [za!, rb!]] as const) { positions.set([z, r * st, r * ct], vi * 3); colors.set(LATHE_CAP_COLOR, vi * 3); vi++; }
         indices.set([k, k + 1, k + 2, k, k + 2, k + 3], ii); ii += 6;
       }
       for (const g of segs) edge.push(g.z1, g.r1 * st, g.r1 * ct, g.z2, g.r2 * st, g.r2 * ct);

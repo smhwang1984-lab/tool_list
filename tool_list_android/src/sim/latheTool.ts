@@ -8,6 +8,8 @@ export class ToolShapeError extends Error {}
 export interface LatheTool {
   /** 선삭(축대칭) 단면. 페이스커터처럼 선삭에 못 쓰는 공구는 null */
   poly: Float64Array | null; // [z0, r0, z1, r1, ...]
+  /** 솔리드 엔진(latheMeshStock)용 단면 — 둥근 부분을 현 오차 0.005 mm 로 나눈 것. 없으면 poly 를 쓴다 */
+  solidPoly?: Float64Array | null;
   /** 턴밀(3D)용 공구 형상 — 드릴·엔드밀·페이스커터만 */
   millShape: ToolShape | null;
   kind: string;
@@ -67,7 +69,14 @@ export function convexHull(points: Pt[]): Pt[] {
   return [...lower.slice(0, -1), ...upper.slice(0, -1)];
 }
 
-function insertPolygon(g: ToolGeometry): Pt[] {
+const SOLID_ARC_TOL = 0.005;
+/** 반지름 radius, 각도 spanDeg 호의 분할 수. arcTol 이 없으면 def 그대로 */
+function arcDivisions(radius: number, spanDeg: number, arcTol: number | null, def: number): number {
+  if (arcTol === null || radius <= arcTol) return def;
+  return Math.max(def, Math.ceil(spanDeg / ((2 * Math.acos(1 - arcTol / radius) * 180) / Math.PI)));
+}
+
+function insertPolygon(g: ToolGeometry, arcTol: number | null = null): Pt[] {
   const shape = g.shape;
   if (!shape) throw new ToolShapeError('인서트 형상을 해석하지 못함(INSERT 문구 확인)');
   let tip = String(g.tip ?? '');
@@ -76,7 +85,8 @@ function insertPolygon(g: ToolGeometry): Pt[] {
   if (shape === 'R') {
     const radius = (g.ic ?? 0) / 2;
     if (radius <= 0) throw new ToolShapeError('원형 인서트의 지름을 모름');
-    const circle: Pt[] = Array.from({ length: 40 }, (_, i): Pt => { const a = (i / 40) * 2 * Math.PI; return [radius * Math.cos(a), radius * Math.sin(a)]; });
+    const n = arcDivisions(radius, 360, arcTol, 40);
+    const circle: Pt[] = Array.from({ length: n }, (_, i): Pt => { const a = (i / n) * 2 * Math.PI; return [radius * Math.cos(a), radius * Math.sin(a)]; });
     const ref: Pt = tip === '9' ? [0, 0] : [-radius, -radius];
     const [sz, sr] = TIP_FLIPS[tip]!;
     return applyFlips(circle.map(([z, r]): Pt => [z - ref[0], r - ref[1]]), sz, sr);
@@ -98,7 +108,7 @@ function insertPolygon(g: ToolGeometry): Pt[] {
     const bis = rad(theta1 - alpha / 2);
     const dist = nose / Math.sin(half);
     const cz = dist * Math.cos(bis), cr = dist * Math.sin(bis);
-    const nArc = Math.max(2, Math.ceil((180 - alpha) / 10));
+    const nArc = arcDivisions(nose, 180 - alpha, arcTol, Math.max(2, Math.ceil((180 - alpha) / 10)));
     const arc = linspace(theta1 + 90, theta2 + 270, nArc + 1).map((p): Pt => [cz + nose * Math.cos(rad(p)), cr + nose * Math.sin(rad(p))]);
     poly = [...arc, ...verts.slice(1)];
     origin = tip === '9' ? [cz, cr] : [cz - nose, cr - nose];
@@ -110,9 +120,9 @@ function insertPolygon(g: ToolGeometry): Pt[] {
   return applyFlips(poly.map(([z, r]): Pt => [z - origin[0], r - origin[1]]), sz, sr);
 }
 
-function rectPolygon(zLo: number, zHi: number, rLo: number, rHi: number, corner: number, rl: boolean, rh: boolean, zl: boolean, zh: boolean): Pt[] {
+function rectPolygon(zLo: number, zHi: number, rLo: number, rHi: number, corner: number, rl: boolean, rh: boolean, zl: boolean, zh: boolean, arcTol: number | null): Pt[] {
   const R = Math.max(0, Math.min(corner, (zHi - zLo) / 2, (rHi - rLo) / 2));
-  const arc = (cz: number, cr: number, a0: number, a1: number): Pt[] => linspace(a0, a1, 5).map((a): Pt => [cz + R * Math.cos(rad(a)), cr + R * Math.sin(rad(a))]);
+  const arc = (cz: number, cr: number, a0: number, a1: number): Pt[] => linspace(a0, a1, arcDivisions(R, 90, arcTol, 4) + 1).map((a): Pt => [cz + R * Math.cos(rad(a)), cr + R * Math.sin(rad(a))]);
   return [
     ...(R && rl && zl ? arc(zLo + R, rLo + R, 180, 270) : [[zLo, rLo] as Pt]),
     ...(R && rl && zh ? arc(zHi - R, rLo + R, 270, 360) : [[zHi, rLo] as Pt]),
@@ -121,7 +131,7 @@ function rectPolygon(zLo: number, zHi: number, rLo: number, rHi: number, corner:
   ];
 }
 
-function groovePolygon(g: ToolGeometry): Pt[] {
+function groovePolygon(g: ToolGeometry, arcTol: number | null = null): Pt[] {
   const width = g.width;
   if (!width || width <= 0) throw new ToolShapeError('홈 폭(T)을 모름 — 툴리스트 T 칸에 입력하세요');
   const corner = g.nose_r ?? 0;
@@ -130,7 +140,7 @@ function groovePolygon(g: ToolGeometry): Pt[] {
   if (g.kind === '정면홈') {
     if (!['3', '4', '9'].includes(tip)) tip = '4';
     const [rLo, rHi] = ({ '4': [-width, 0], '3': [0, width], '9': [-width / 2, width / 2] } as Record<string, [number, number]>)[tip]!;
-    return rectPolygon(0, reach, rLo, rHi, corner, true, true, true, false);
+    return rectPolygon(0, reach, rLo, rHi, corner, true, true, true, false, arcTol);
   }
   const internal = g.kind === '내경홈';
   const allowed = internal ? ['4', '1', '9'] : ['3', '2', '9'];
@@ -138,8 +148,8 @@ function groovePolygon(g: ToolGeometry): Pt[] {
   const zr: Record<string, [number, number]> = { [allowed[0]!]: [0, width], [allowed[1]!]: [-width, 0], '9': [-width / 2, width / 2] };
   const [zLo, zHi] = zr[tip]!;
   return internal
-    ? rectPolygon(zLo, zHi, -reach, 0, corner, false, true, true, true)
-    : rectPolygon(zLo, zHi, 0, reach, corner, true, false, true, true);
+    ? rectPolygon(zLo, zHi, -reach, 0, corner, false, true, true, true, arcTol)
+    : rectPolygon(zLo, zHi, 0, reach, corner, true, false, true, true, arcTol);
 }
 
 function threadPolygon(g: ToolGeometry): Pt[] {
@@ -173,19 +183,16 @@ function centerPolygon(shape: ToolShape): Pt[] {
 export function latheToolFromGeometry(g: ToolGeometry, name = ''): LatheTool {
   const kind = g.kind || '';
   let poly: Pt[] | null;
+  let solid: Pt[] | null = null;
   let millShape: ToolShape | null = null;
-  if (kind === '외경' || kind === '내경') poly = insertPolygon(g);
-  else if (['외경홈', '내경홈', '정면홈', '절단'].includes(kind)) poly = groovePolygon(g);
+  if (kind === '외경' || kind === '내경') { poly = insertPolygon(g); solid = insertPolygon(g, SOLID_ARC_TOL); }
+  else if (['외경홈', '내경홈', '정면홈', '절단'].includes(kind)) { poly = groovePolygon(g); solid = groovePolygon(g, SOLID_ARC_TOL); }
   else if (kind === '외경나사' || kind === '내경나사') poly = threadPolygon(g);
   else if (kind === '드릴' || kind === '엔드밀') { millShape = millToolShape(g); poly = centerPolygon(millShape); }
   else if (kind === '페이스커터') { millShape = millToolShape(g); poly = null; }
   else if (kind === '비절삭') throw new ToolShapeError('비절삭 공구');
   else throw new ToolShapeError('공구 종류를 모름 — 툴리스트 종류 칸을 확인하세요');
-  let flat: Float64Array | null = null;
-  if (poly) {
-    flat = new Float64Array(poly.length * 2);
-    poly.forEach(([z, r], i) => { flat![i * 2] = z; flat![i * 2 + 1] = r; });
-  }
+  const flat = (p: Pt[] | null): Float64Array | null => (p ? Float64Array.from(p.flat()) : null);
   const isThread = kind === '외경나사' || kind === '내경나사';
-  return { poly: flat, millShape, kind, name, threadAngle: isThread ? g.thread_angle || null : null, internal: kind === '내경나사' };
+  return { poly: flat(poly), solidPoly: flat(solid ?? poly), millShape, kind, name, threadAngle: isThread ? g.thread_angle || null : null, internal: kind === '내경나사' };
 }

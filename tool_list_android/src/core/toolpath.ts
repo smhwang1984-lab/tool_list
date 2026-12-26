@@ -19,6 +19,8 @@ const ARC_PLANE_AXES: Record<string, [number, number, number, 'i' | 'j' | 'k', '
 const ARC_CHORD_TOLERANCE_MM = 0.05;
 const ARC_MIN_SEGMENTS = 6;
 const ARC_MAX_SEGMENTS = 720;
+/** 원본 v3.0.0: 선반 경로(원호·C축 회전 절삭)는 0.005 mm 로 나눈다. 밀링은 0.05 그대로. */
+const LATHE_CHORD_TOLERANCE_MM = 0.005;
 const LATHE_C_ARC_STEP_DEG = 5.0;
 // 원본 v2.6.5: 7000 -> 24000(사용자 지정). 장비 설정의 "급속 속도"가 있으면 그 값을 쓴다.
 export const RAPID_FEED_MM_PER_MIN = 24000.0;
@@ -121,6 +123,12 @@ export function latheRotateC(point: number[], cDeg: number): Vec3 {
 }
 export function latheWorldPoint(z: number, xDia: number, cDeg = 0, y = 0): Vec3 {
   return latheRotateC(latheLocalPoint(z, xDia, y), cDeg);
+}
+/** C축이 도는 절삭 이동의 각도 간격 — 현 오차가 LATHE_CHORD_TOLERANCE_MM 이하(상한 5도). 급속은 5도를 그대로 쓴다. */
+export function latheCStepDeg(startLocal: number[], endLocal: number[]): number {
+  const radius = Math.max(Math.hypot(startLocal[1]!, startLocal[2]!), Math.hypot(endLocal[1]!, endLocal[2]!));
+  if (radius <= LATHE_CHORD_TOLERANCE_MM) return LATHE_C_ARC_STEP_DEG;
+  return Math.min((2 * Math.acos(1 - LATHE_CHORD_TOLERANCE_MM / radius) * 180) / Math.PI, LATHE_C_ARC_STEP_DEG);
 }
 export function latheCArcAngles(startC: number, endC: number, step = LATHE_C_ARC_STEP_DEG): number[] {
   const delta = Number(endC) - Number(startC);
@@ -255,7 +263,7 @@ const numOr0 = (m: RegExpExecArray | null): number => (m ? Number.parseFloat(m[1
 
 interface ArcPatterns { i: RegExp; j: RegExp; k: RegExp; r: RegExp }
 function arcPoints(
-  line: string, start: number[], target: number[], motion: string, plane: string, pats: ArcPatterns,
+  line: string, start: number[], target: number[], motion: string, plane: string, pats: ArcPatterns, tolerance = ARC_CHORD_TOLERANCE_MM,
 ): Vec3[] {
   const [ui, vi, wi, uLetter, vLetter] = ARC_PLANE_AXES[plane] ?? ARC_PLANE_AXES.G17!;
   const offs = { i: pats.i, j: pats.j, k: pats.k };
@@ -291,8 +299,8 @@ function arcPoints(
   if (motion === 'G02' && aEnd >= aStart) aEnd -= 2 * Math.PI;
   else if (motion === 'G03' && aEnd <= aStart) aEnd += 2 * Math.PI;
   const delta = aEnd - aStart;
-  const maxStep = radius > ARC_CHORD_TOLERANCE_MM
-    ? 2 * Math.acos(Math.max(-1.0, 1.0 - ARC_CHORD_TOLERANCE_MM / radius)) : Math.PI / 6;
+  const maxStep = radius > tolerance
+    ? 2 * Math.acos(Math.max(-1.0, 1.0 - tolerance / radius)) : Math.PI / 6;
   let segments = maxStep > 0 ? Math.ceil(Math.abs(delta) / maxStep) + 1 : ARC_MIN_SEGMENTS;
   segments = Math.max(ARC_MIN_SEGMENTS, Math.min(ARC_MAX_SEGMENTS, segments));
   const last = segments - 1;
@@ -1040,10 +1048,10 @@ export function processNcLines(lines: readonly string[], machineType: string, sp
           push({ pt: rotate ? latheRotateC(p, ccDeg) : p, type: currentMotion, valid: true, src_line: idx, seq: seqPos });
         }
       };
-      if (polar) addArc(arcPoints(lineUpper, startLocal, targetLocal, currentMotion, 'LATHE_G17', ARC_PATS), true);
+      if (polar) addArc(arcPoints(lineUpper, startLocal, targetLocal, currentMotion, 'LATHE_G17', ARC_PATS, LATHE_CHORD_TOLERANCE_MM), true);
       else if (latheMilling && (currentPlane === 'G17' || currentPlane === 'G19')) {
-        addArc(arcPoints(lineUpper, startLocal, targetLocal, currentMotion, currentPlane === 'G17' ? 'LATHE_G17' : 'LATHE_G19', ARC_PATS), true);
-      } else addArc(arcPoints(lineUpper, startPt, targetPt, currentMotion, 'LATHE', ARC_PATS), false);
+        addArc(arcPoints(lineUpper, startLocal, targetLocal, currentMotion, currentPlane === 'G17' ? 'LATHE_G17' : 'LATHE_G19', ARC_PATS, LATHE_CHORD_TOLERANCE_MM), true);
+      } else addArc(arcPoints(lineUpper, startPt, targetPt, currentMotion, 'LATHE', ARC_PATS, LATHE_CHORD_TOLERANCE_MM), false);
       setCoord(targetPt);
     } else if (isArc) {
       const arcPts = arcPoints(lineUpper, startPt, localTargetPt, currentMotion, currentPlane, ARC_PATS);
@@ -1056,8 +1064,9 @@ export function processNcLines(lines: readonly string[], machineType: string, sp
       if (g43Active) setCoord(last ?? targetPt);
     } else if (isLathe && !polar && startCc !== ccDeg) {
       const arcEnd = cAbsolute ? latheCRolloverEnd(startCc, ccDeg) : ccDeg;
-      const pts = latheCArcPoints(startLocal, targetLocal, startCc, arcEnd);
-      const angs = latheCArcAngles(startCc, arcEnd);
+      const stepDeg = currentMotion === 'G00' ? LATHE_C_ARC_STEP_DEG : latheCStepDeg(startLocal, targetLocal);
+      const pts = latheCArcPoints(startLocal, targetLocal, startCc, arcEnd, stepDeg);
+      const angs = latheCArcAngles(startCc, arcEnd, stepDeg);
       pts.forEach((p, k) => push({ pt: p, type: currentMotion, valid: true, src_line: idx, seq: seqPos, c: angs[k]! }));
       setCoord(targetPt);
     } else {

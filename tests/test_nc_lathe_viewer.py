@@ -408,7 +408,7 @@ M30
         dialog.dim_spins['length'].setValue(40.0)
         dialog.dim_spins['front_z'].setValue(0.0)
         dialog.enable_check.setChecked(True)
-        dialog.resolution_combo.setCurrentText('0.1')
+        dialog._set_resolution_key('0.1')
         viewer._sim_sync = True
         dialog._decide_run_simulation = lambda: True
         dialog._apply()
@@ -429,6 +429,107 @@ M30
         self.assertEqual(reopened.section_combo.currentData(), 'half')
         self.assertIn('lathe_stock/diameter', viewer.settings.allKeys())
         self.assertFalse([k for k in viewer.settings.allKeys() if k.startswith('stock/')])
+
+    # -- 초고정밀(솔리드, v3.0.0) ----------------------------------------------------------
+    MESH = 'mesh:ultra'
+
+    def require_mesh(self):
+        import nc_sim_mesh
+        if not nc_sim_mesh.mesh_engine_available():
+            self.skipTest('manifold3d가 없습니다')
+
+    def test_dialog_offers_and_restores_the_solid_engine(self):
+        self.require_mesh()
+        viewer = self.load()
+        dialog = self.isolated_dialog(viewer)
+        self.assertEqual([dialog.resolution_combo.itemData(i) for i in range(dialog.resolution_combo.count())],
+                         [None, '자동', '0.02', '0.05', '0.1', '0.2', None, self.MESH])
+        self.assertFalse(dialog.export_button.isEnabled())
+        for key, value in (('diameter', 50.0), ('length', 40.0), ('front_z', 0.0)):
+            dialog.dim_spins[key].setValue(value)
+        dialog._set_resolution_key(self.MESH)
+        self.assertFalse(dialog.quality_combo.isEnabled())
+        viewer._sim_sync = True
+        dialog._decide_run_simulation = lambda: True
+        dialog._apply()
+        self.assertTrue(viewer.sim_wait())
+        self.assertEqual(viewer.sim_stock.engine_name, 'mesh')
+        self.assertTrue(viewer.sim_stock.any_cut())
+        self.assertIn('솔리드', viewer.sim_engine_info_text())
+        dialog.refresh_status()
+        self.assertTrue(dialog.export_button.isEnabled())
+        reopened = LatheStockDialog(viewer)
+        self.addCleanup(reopened.deleteLater)
+        self.assertEqual(reopened._resolution_key(), self.MESH)
+        dialog._set_resolution_key('0.05')
+        self.assertTrue(dialog.quality_combo.isEnabled())
+
+    def test_solid_engine_is_disabled_without_the_library(self):
+        from unittest import mock
+        viewer = self.load()
+        with mock.patch('nc_viewer_widget.mesh_engine_available', return_value=False):
+            dialog = self.isolated_dialog(viewer)
+            combo = dialog.resolution_combo
+            self.assertFalse(combo.model().item(combo.findData(self.MESH)).isEnabled())
+            dialog._set_resolution_key(self.MESH)
+            self.assertEqual(dialog._resolution_key(), '자동')
+            stock = self.apply(viewer, resolution=self.MESH)
+            self.assertIsInstance(stock, nc_lathe_sim.LatheStock)
+
+    def test_solid_engine_survives_a_program_change_and_exports_a_closed_stl(self):
+        self.require_mesh()
+        viewer = self.load()
+        turned = self.apply(viewer, resolution=self.MESH).volume()
+        viewer._sim_sync = True
+        viewer.set_source_text(self.TURNMILL, {}, geometry_map(self.TURNMILL_ROWS))
+        self.assertTrue(viewer.sim_wait())
+        stock = viewer.sim_stock
+        self.assertEqual((stock.engine_name, stock.is_turnmill, stock.milled), ('mesh', True, True))
+        self.assertLess(stock.volume(), turned)
+        self.assertEqual(stock.rapid_cut_warnings, [])
+        self.assertIn('솔리드로 계산', viewer.sim_status_text)
+        for section in ('3q', 'half', 'full'):
+            viewer.sim_section_mode = section
+            viewer._sim_do_mesh_refresh()
+            self.assertIsNotNone(viewer.sim_mesh_item)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'part.stl')
+            viewer.export_stock_stl(path)
+            with open(path, 'rb') as f:
+                data = f.read()
+        tri = np.frombuffer(data, dtype=np.dtype([('n', '<f4', 3), ('v', '<f4', (3, 3)), ('a', '<u2')]), offset=84)['v'].astype(float)
+        volume = np.einsum('ij,ij->i', tri[:, 0], np.cross(tri[:, 1], tri[:, 2])).sum() / 6
+        self.assertLess(abs(volume / stock.volume() - 1), 1e-4)
+
+    def test_backward_seek_matches_a_fresh_run_with_the_solid_engine(self):
+        self.require_mesh()
+        viewer = self.load(self.TURNMILL, self.TURNMILL_ROWS)
+        full = self.apply(viewer, resolution=self.MESH).volume()
+        seqs = viewer.sim_seg['seq1']
+        for seq in (int(seqs[len(seqs) // 3]), int(seqs[-1])):
+            viewer._sim_advance_to_seq(seq)
+            self.assertTrue(viewer.sim_wait())
+        self.assertAlmostEqual(viewer.sim_stock.volume(), full, places=3)
+
+    def test_lathe_paths_are_split_finer_but_milling_is_unchanged(self):
+        """선반 원호와 C축 회전 절삭은 현 오차 0.005 mm, 급속과 밀링은 예전 간격 그대로."""
+        def points(program, machine, marker):
+            viewer = self.viewer
+            viewer.current_machine_type = machine
+            viewer.set_source_text(program, {}, geometry_map())
+            line = program.splitlines().index(marker)
+            return np.array([p['pt'] for path in viewer.tool_paths.values() for p in path if p['src_line'] == line])
+        lathe = 'O1\nN1\nT0101\nG0X100.Z0.\n%s\nM30\n%%'
+        arc = points(lathe % 'G3X140.Z-20.R20.F.1', LATHE, 'G3X140.Z-20.R20.F.1')
+        mid = (arc[1:] + arc[:-1]) / 2
+        self.assertLessEqual(np.max(20.0 - np.hypot(mid[:, 0] + 20.0, mid[:, 2] - 50.0)), 0.005 + 1e-6)
+        turn = 'O1\nN1\nM35\nT0101\nG0X100.Z-5.C0.\n%s\nM30\n%%'
+        cut = points(turn % 'G1C90.F100', LATHE, 'G1C90.F100')
+        mid = (cut[1:] + cut[:-1]) / 2
+        self.assertLessEqual(np.max(50.0 - np.hypot(mid[:, 1], mid[:, 2])), 0.005 + 1e-6)
+        self.assertEqual(len(points(turn % 'G0C90.', LATHE, 'G0C90.')), 18)
+        mill = points('O1\nT1M6\nG90G54G0X0Y0\nG43Z5.H1\nG2X40.Y0I20.J0F100\nM30\n%', MILLING, 'G2X40.Y0I20.J0F100')
+        self.assertEqual(len(mill), int(np.ceil(np.pi / (2 * np.arccos(1 - 0.05 / 20.0)))))
 
     def test_dialog_rejects_bore_not_smaller_than_diameter(self):
         viewer = self.load()

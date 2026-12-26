@@ -99,7 +99,7 @@ function setup(makeStock: ((b: Bounds, r: number) => GpuStockLike | null) | null
   const made: { bounds: Bounds; resolution: number }[] = [];
   const engine = new SimEngine((m) => msgs.push(m), makeStock ? (b, r) => { made.push({ bounds: b, resolution: r }); return makeStock(b, r); } : null);
   engine.handle({ t: 'program', source: { kind: 'mill', res, shapes } });
-  const last = (): EngineStatus => [...msgs].reverse().find((m) => m.t !== 'progress')!.status as EngineStatus;
+  const last = (): EngineStatus => [...msgs].reverse().find((m) => 'status' in m)!.status as EngineStatus;
   let id = 0;
   const goto = async (seq: number | null): Promise<void> => {
     const my = ++id;

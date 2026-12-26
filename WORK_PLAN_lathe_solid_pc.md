@@ -12,7 +12,7 @@ PC의 Claude Code에는 이렇게 시키면 된다.
 
 ---
 
-## [ ] W0. 준비
+## [x] W0. 준비
 
 ```bat
 git_sync.bat
@@ -28,7 +28,7 @@ cd tool_list_android && npm install && npm test && cd ..
 
 **확인**: 고치기 전 통과/실패 수를 적었다.
 
-## [ ] W1. 데스크톱 엔진 — 선삭
+## [x] W1. 데스크톱 엔진 — 선삭
 
 새 파일 `nc_lathe_mesh.py`, 클래스 `LatheMeshStock`. 기존 `nc_lathe_sim.py`는 고치지 않는다.
 
@@ -46,7 +46,7 @@ cd tool_list_android && npm install && npm test && cd ..
 **확인** `tests/test_nc_lathe_mesh.py`: 원통 · 홈 · 내경 체적이 이론값과 0.05% 이내, 0.02 mm 격자와 0.05% 이내, 나사 홈 수 일치,
 급속은 체적이 줄지 않고 경고만 남음, 스냅샷 복원, 취소.
 
-## [ ] W2. 데스크톱 엔진 — 턴밀
+## [x] W2. 데스크톱 엔진 — 턴밀
 
 - 단면을 `Manifold.revolve`로 돌린다. 좌표는 월드 `(x, y, z) = (기계 Z, r sin, r cos)`로 맞춘다.
 - 스윕은 `nc_sim_mesh.ToolSolid`와 `MeshStock._sweep`을 다시 쓴다. C축 회전으로 축이 바뀌는 이동도 이 함수가 나눠 처리한다.
@@ -58,7 +58,7 @@ cd tool_list_android && npm install && npm test && cd ..
 0.2 mm 이하로 비교하고 1% 이내인지 본다. `TurnMill_Test.nc`는 메모리 부족 없이 끝나고 취소가 된다.
 NC는 `tool_list_android\tests\fixtures`에 있다.
 
-## [ ] W3. 데스크톱 엔진 — 표시와 STL
+## [x] W3. 데스크톱 엔진 — 표시와 STL
 
 - 색: 공구별 / 단색 / 깊이(반경 기준). 회전면은 (Z, 반경)으로 가까운 단면 변의 색을 찾고, 턴밀 면은 원본 ID로 찾는다.
 - 단면 보기(3/4 · 반 · 전체): 솔리드를 잘라 그리고 잘린 면은 `CAP_COLOR`로 칠한다. 버전 + 단면 방식으로 캐시한다.
@@ -67,7 +67,7 @@ NC는 `tool_list_android\tests\fixtures`에 있다.
 
 **확인**: 단면 3종에서 메쉬가 나온다. STL 체적 = 소재 체적이고 닫힌 솔리드다.
 
-## [ ] W4. 데스크톱 화면 연결 — `nc_viewer_widget.py`
+## [x] W4. 데스크톱 화면 연결 — `nc_viewer_widget.py`
 
 | 위치 | 할 일 |
 |---|---|
@@ -88,7 +88,7 @@ NC는 `tool_list_android\tests\fixtures`에 있다.
 기존 테스트의 `setCurrentText('0.1')`은 목록 글자가 바뀌면 키로 고르게 고친다. `%PY% -m pytest tests -q` 통과.
 앱을 직접 띄워 O4812로 목록 · 단면 · 색 · STL · 재생을 눈으로 본다.
 
-## [ ] W5. 안드로이드 — `tool_list_android/src`
+## [x] W5. 안드로이드 — `tool_list_android/src`
 
 | 파일 | 할 일 |
 |---|---|
@@ -102,7 +102,7 @@ NC는 `tool_list_android\tests\fixtures`에 있다.
 
 **확인**: `npm test`와 `npm run build` 통과.
 
-## [ ] W6. 골든
+## [x] W6. 골든
 
 - 새 `tool_list_android\tools\golden\export_lathe_mesh.py` → 결과는 **새 폴더** `tests\golden\lathe_mesh`에 쓴다.
   `export_lathe.py`는 `golden\lathe` 폴더를 비우고 쓰므로 섞으면 지워진다.
@@ -113,7 +113,9 @@ NC는 `tool_list_android\tests\fixtures`에 있다.
 
 **확인**: `git diff --stat tool_list_android/tests/golden`에 새 폴더와 `SOURCE_REV`만 있다.
 
-## [ ] W7. 버전과 기록
+결과: 원호 · C축 분할을 함께 고쳐서 선반 toolpath · lathe 골든도 바뀌었다(의도한 변경). 밀링 골든은 그대로다.
+
+## [x] W7. 버전과 기록
 
 ```bat
 %PY% bump_version.py --set 3.0.0
@@ -125,7 +127,7 @@ cd tool_list_android && npm run bump -- --minor && cd ..
 
 **확인**: `%PY% bump_version.py --check`, 안드로이드 `npm run bump -- --check`가 일치, 양쪽 테스트 통과.
 
-## [ ] W8. 빌드
+## [x] W8. 빌드
 
 ```bat
 %PY% -m PyInstaller --noconfirm --clean NC_Tool_List.spec
@@ -139,20 +141,20 @@ tool_list_android\build_release.bat
 
 **확인**: 설치본 앱이 켜지고 선반 솔리드 항목이 활성이다(`manifold3d`가 빌드에 들어갔다는 뜻). APK는 이전 버전 위에 설치된다.
 
-## [ ] W9. 실제 확인
+## [ ] W9. 실제 확인 (PC 완료, 휴대폰·CAD·실제 프로그램은 사용자 확인 대기)
 
 | 확인 | PC | 휴대폰 |
 |---|---|---|
-| O4812 솔리드 계산 시간 | | |
-| O1699 솔리드 계산 시간 | | |
-| `TurnMill_Test.nc` 시간 · 취소 · 메모리 | | |
-| 단면 3종, 공구별 색 | | |
-| STL을 CAD로 열기 | | |
-| 실제 가공 프로그램 1개 | | |
+| O4812 솔리드 계산 시간 | 5초 | |
+| O1699 솔리드 계산 시간 | 6초(다른 작업과 겹치면 19초) | |
+| `TurnMill_Test.nc` 시간 · 취소 · 메모리 | 145초 · 취소 됨 · 최대 0.17 GB | |
+| 단면 3종, 공구별 색 | 됨(O4812) | |
+| STL을 CAD로 열기 | 사용자 확인 필요(닫힌 솔리드·체적은 시험으로 확인) | |
+| 실제 가공 프로그램 1개 | 사용자 확인 필요 | |
 
 클라우드 실험에서 `TurnMill_Test.nc`는 약 9분 이상으로 추정했다. 휴대폰은 재지 못했으니 이 표가 첫 실측이다.
 
-## [ ] W10. Git
+## [x] W10. Git
 
 ```bat
 git add -A
@@ -166,5 +168,5 @@ git_publish.bat "v3.0.0 / 안드로이드 v2.4.0: 선반 초고정밀(솔리드)
 ## 이번에 하지 않는 것
 
 - 선반 GPU 엔진
-- 경로 원호 · C축 분할 오차 0.05 mm 개선(다음 작업에서 밀링과 함께)
+- 밀링 경로 원호의 분할 오차 0.05 mm 개선(선반 원호 · C축은 2026-12-26 사용자 요청으로 이번에 넣었다)
 - G41/G42 인선 R 보정, 나사 나선 형상

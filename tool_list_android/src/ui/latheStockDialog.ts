@@ -1,13 +1,17 @@
 // 선반 소재 창 — 원본 LatheStockDialog (지름·길이·앞면 Z·내경·해상도)
 import { getPref, setPref } from '../platform/prefs';
 import { LatheStockSpec } from '../sim/latheStock';
+import {
+  LATHE_MESH_SLOW_MOVES, LATHE_RES_CPU_KEYS, normalizeLatheResolutionKey, RES_GROUP_CPU, RES_GROUP_MESH, RES_MESH_KEYS, resolutionLabel,
+  simResolutionOf, type SimResolution,
+} from '../sim/resolutionKeys';
 import type { SimStatus } from '../viewer/simLayer';
 import { el, showDialog, toast } from './dialog';
 
 export interface LatheStockDialogContext {
   /** 툴패스 (z, r) 범위. 없으면 null */
   extent: () => { zMin: number; zMax: number; rMax: number } | null;
-  apply: (spec: LatheStockSpec, resolution: number | null, enabled: boolean) => void;
+  apply: (spec: LatheStockSpec, resolution: SimResolution, enabled: boolean) => void;
   clear: () => void;
   status: () => SimStatus;
   setToolpathVisible: (on: boolean) => void;
@@ -17,7 +21,6 @@ export interface LatheStockDialogContext {
 }
 
 const KEY = 'sim_lathe_stock_v1';
-const RES_ITEMS = ['자동', '0.02', '0.05', '0.1', '0.2'];
 interface Saved { diameter: number; length: number; frontZ: number; bore: number; resolution: string; enabled: boolean }
 const defaults = (): Saved => ({ diameter: 50, length: 100, frontZ: 0, bore: 0, resolution: '자동', enabled: true });
 function load(): Saved {
@@ -35,13 +38,18 @@ export function showLatheStockDialog(ctx: LatheStockDialogContext): void {
   const row = (label: string, ...c: HTMLElement[]): HTMLElement => { const r = el('div', { class: 'stock-row' }); const n = el('span'); n.textContent = label; r.append(n, ...c); return r; };
   const dia = num(s.diameter), len = num(s.length), fz = num(s.frontZ), bore = num(s.bore);
   const resSel = el('select');
-  for (const r of RES_ITEMS) resSel.append(new Option(r, r));
-  resSel.value = s.resolution;
+  for (const [label, keys] of [[RES_GROUP_CPU, LATHE_RES_CPU_KEYS], [RES_GROUP_MESH, RES_MESH_KEYS]] as const) {
+    const g = document.createElement('optgroup');
+    g.label = label;
+    for (const k of keys) g.append(new Option(resolutionLabel(k), k));
+    resSel.append(g);
+  }
+  resSel.value = normalizeLatheResolutionKey(s.resolution);
   const margin = num(2);
   const fit = el('button', { type: 'button' });
   fit.textContent = '툴패스 범위에 맞추기';
   for (const [l, c] of [['소재 지름 (mm)', dia], ['소재 길이 (mm)', len], ['앞면 Z', fz], ['내경 지름', bore]] as const) { const r = row(l, c); r.classList.add('single'); body.append(r); }
-  { const r = row('해상도(mm)', resSel); r.classList.add('single'); body.append(r); }
+  { const r = row('해상도', resSel); r.classList.add('single'); body.append(r); }
   body.append(row('여유(mm)', margin, fit));
   const enable = el('input', { type: 'checkbox' });
   enable.checked = s.enabled;
@@ -54,20 +62,23 @@ export function showLatheStockDialog(ctx: LatheStockDialogContext): void {
   const lineLabel = el('label', { class: 'stock-enable' });
   lineLabel.append(lineCheck, document.createTextNode(' 툴패스 선 표시 (끄면 가공 형상이 잘 보입니다)'));
   const note = el('div', { class: 'stock-note' });
-  note.textContent = '소재는 앞면 Z 에서 -Z 쪽으로 길이만큼, 중심축은 X0 입니다. 선삭·홈·나사(G76, 피치 간격 V홈)·중심 드릴/엔드밀을 깎고, 턴밀(M35) 이동은 3D 복셀로 깎습니다. 형상은 3/4 단면으로 보입니다.';
+  note.textContent = '소재는 앞면 Z 에서 -Z 쪽으로 길이만큼, 중심축은 X0 입니다. 선삭·홈·나사(G76, 피치 간격 V홈)·중심 드릴/엔드밀을 깎고, 턴밀(M35) 이동은 3D 복셀로 깎습니다. 초고정밀(솔리드)을 고르면 격자 없이 단면과 입체에서 바로 빼서 벽·모서리가 정확합니다(형상 오차 0.005 mm). 형상은 3/4 단면으로 보입니다.';
   const statusLabel = el('div', { class: 'stock-status' });
   body.append(enableLabel, lineLabel, note, statusLabel);
 
   const refreshStatus = (): void => {
     const st = ctx.status();
     const parts: string[] = [];
-    if (st.hasStock) parts.push(`선반 격자 ${st.nx}×${st.ny} (${(st.cells / 1000).toFixed(0)}천 칸, ${st.resolution}mm) · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
-    if (st.engine === 'lathe3d') parts.push('턴밀(M35)이 있어 3D 복셀로 계산합니다(선삭 세부는 복셀 크기로 표시됩니다).');
+    if (st.hasStock && st.mesh) parts.push(`초고정밀(솔리드) · 형상 오차 0.005mm · 삼각형 ${st.meshTris.toLocaleString()}개 · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
+    else if (st.hasStock) parts.push(`선반 격자 ${st.nx}×${st.ny} (${(st.cells / 1000).toFixed(0)}천 칸, ${st.resolution}mm) · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
+    if (st.meshError) parts.push(st.meshError);
+    if (st.engine === 'lathe3d' && !st.mesh) parts.push('턴밀(M35)이 있어 3D 복셀로 계산합니다(선삭 세부는 복셀 크기로 표시됩니다).');
     const inf = ctx.info();
+    if (inf && resSel.value.startsWith('mesh:') && inf.turnmillMoves > LATHE_MESH_SLOW_MOVES) parts.push(`턴밀 이동이 ${inf.turnmillMoves.toLocaleString()}개라 초고정밀 계산이 오래 걸릴 수 있습니다.`);
     if (inf) {
       if (inf.turnmillMoves) {
         const done = inf.turnmillMoves - inf.turnmillSkipped;
-        parts.push(done > 0 ? `턴밀(M35) 이동 ${done}개를 3D 복셀로 계산` : `턴밀(M35) 이동 ${inf.turnmillMoves}개 — 계산할 수 있는 턴밀 공구가 없음`);
+        parts.push(done > 0 ? `턴밀(M35) 이동 ${done}개를 ${st.mesh ? '솔리드' : '3D 복셀'}로 계산` : `턴밀(M35) 이동 ${inf.turnmillMoves}개 — 계산할 수 있는 턴밀 공구가 없음`);
         if (inf.turnmillSkipped && done > 0) parts.push(`공구 형상이 없어 제외된 턴밀 이동 ${inf.turnmillSkipped}개`);
         if (inf.axisCorrected) parts.push(`진입 방향이 평면과 어긋나 평면 기준으로 공구 축을 정한 가공 ${inf.axisCorrected}곳`);
       }
@@ -81,6 +92,7 @@ export function showLatheStockDialog(ctx: LatheStockDialogContext): void {
     statusLabel.textContent = parts.join('\n');
   };
   refreshStatus();
+  resSel.addEventListener('change', refreshStatus);
 
   fit.addEventListener('click', () => {
     const e = ctx.extent();
@@ -107,7 +119,7 @@ export function showLatheStockDialog(ctx: LatheStockDialogContext): void {
         if (d <= 0 || l <= 0) { toast('소재 지름과 길이는 0 보다 커야 합니다.'); return false; }
         if (b >= d) { toast('내경은 소재 지름보다 작아야 합니다.'); return false; }
         save();
-        ctx.apply(new LatheStockSpec(d, l, parseFloat(fz.value) || 0, b), resSel.value === '자동' ? null : parseFloat(resSel.value), enable.checked);
+        ctx.apply(new LatheStockSpec(d, l, parseFloat(fz.value) || 0, b), simResolutionOf(resSel.value), enable.checked);
         return true;
       },
     },

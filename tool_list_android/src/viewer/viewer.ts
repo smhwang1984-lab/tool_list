@@ -98,7 +98,7 @@ export interface Viewer {
   /** 확대 고정밀: 지금 화면에 보이는 영역만 더 작은 셀로 다시 계산(null 이면 전체로 되돌림). 쓸 수 없으면 false */
   setQualityZoom(on: boolean): boolean;
   canQualityZoom(): boolean;
-  exportStl(): Uint8Array | null;
+  exportStl(): Promise<Uint8Array | null>;
   setSection(m: '3q' | 'half' | 'full'): void;
   dispose(): void;
 }
