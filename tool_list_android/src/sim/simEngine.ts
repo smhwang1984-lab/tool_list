@@ -17,12 +17,16 @@ import { buildTurnMillMesh, TURNMILL_PREVIEW_VOXELS, TURNMILL_TARGET_VOXELS, Tur
 import { buildLatheProgram, type LatheProgram } from './latheSegments';
 import type { LatheTool } from './latheTool';
 import { LatheMeshStock, type SeamWall } from './latheMeshStock';
-import { loadMeshModule, MESH_CHORD_TOL, meshLoadError, meshModule, MeshStock, WHOLE, type StockPart } from './meshStock';
+import { loadMeshModule, MESH_CHORD_TOL, meshLoadError, meshModule, MeshStock, REFINE_MIN_SEGMENTS, REFINE_ZONES, WHOLE, type StockPart } from './meshStock';
 
 const SNAPSHOT_MEMORY_BYTES = 200 * 1024 * 1024;
 const LIVE_MESH_INTERVAL_MS = 120;
 const LATHE_MESH_SLICE_MS = 600;
 const MESH_CHUNK_MAX = 192;
+/** 목표가 이 시간 동안 그대로일 때만 거친 솔리드 메쉬를 만들어 보낸다(재생 중에는 깎기만 이어 간다) */
+const ROUGH_SETTLE_MS = 250;
+/** 단계별 계산에서 거친 단계가 차지하는 진행률 */
+const ROUGH_SHARE = 0.3;
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** 프로그램을 엔진 안에서 다시 만들기 위한 입력 (구조적 복제가 되는 값만) */
@@ -60,6 +64,8 @@ export interface EngineStatus {
   section?: SectionMode;
   /** 마지막으로 목표까지 다 깎은 target 요청 번호 (재생이 계산을 기다리게 하는 용도) */
   ack: number;
+  /** 이 target 요청의 위치까지 거친 솔리드라도 만들어 보냈다(원본 v3.3.0 단계별 계산). 다 다듬으면 ack 와 같다 */
+  rough: number;
   /** 마지막으로 보낸 메쉬가 지금까지 깎은 모양 그대로인가 */
   fresh: boolean;
 }
@@ -115,6 +121,16 @@ export class SimEngine {
   /** 솔리드가 한 번에 깎는 선분 수 — 기기 속도에 맞춰 한 번이 LATHE_MESH_SLICE_MS 안팎이 되게 바꾼다 */
   private meshChunk = 8;
   private stockReq = 0;
+  // 단계별 계산(원본 v3.3.0, 밀링 솔리드): 구역마다 어디까지 깎았는지 따로 가지고, 멀리 뒤처지면 거친 소재를 먼저 깎아 보인다
+  private zones: number[] = [];
+  private zoneSnaps = new Map<number, (ReturnType<MeshStock['snapshotZone']> | undefined)[]>();
+  private coarse: MeshStock | null = null;
+  private coarseIdx = 0;
+  private coarseFrom = 0;
+  private coarseChunk = 32;
+  private roughSeq: number | null | undefined = undefined;      // 거친 메쉬를 보낸 목표
+  private targetAt = 0;
+  private statusId = 0;
   private preview = false;
   private meshTimer: ReturnType<typeof setTimeout> | undefined;
   private meshCost = 0;
@@ -191,14 +207,14 @@ export class SimEngine {
     return {
       hasStock: !!s, busy: this.running, cells: s?.cellCount() ?? 0, nx: s?.nx ?? 0, ny: s?.ny ?? 0,
       nz: s instanceof VoxelStock || s instanceof TurnMillStock ? s.nz : 1, resolution: s?.resolution ?? 0, cutSegments: this.cutIdx,
-      ack: this.ackId, fresh: !this.dirty && this.hasMesh, gpu: isGpuStock(s), gpuFallback: this.gpuFallback,
+      ack: this.ackId, rough: this.ackId === this.targetId || (this.roughSeq !== undefined && this.roughSeq === this.target) ? this.targetId : 0, fresh: !this.dirty && this.hasMesh, gpu: isGpuStock(s), gpuFallback: this.gpuFallback,
       mesh: SimEngine.isSolid(s), meshTris: SimEngine.isSolid(s) ? s.triangleCount() : 0, meshError: this.meshError, section: this.meshSection,
       ...(s instanceof LatheMeshStock && s.rapidHits.size ? { rapidHits: [...s.rapidHits] } : {}),
       rapidLines: s ? [...new Set(s.rapidWarnings.flatMap((w) => (w.src !== null ? [w.src] : [])))].sort((a, b) => a - b) : [],
     };
   }
 
-  private postStatus(): void { this.post({ t: 'status', status: this.status() }); }
+  private postStatus(): void { this.statusId = this.targetId; this.post({ t: 'status', status: this.status() }); }
 
   /** 솔리드 계산 실패(메모리 부족 등) — 이유를 알리고 기본 엔진으로 처음부터 다시 한다 */
   private leaveSolid(e: unknown): void {
@@ -250,7 +266,13 @@ export class SimEngine {
   /** 엔진이 쥔 GPU 자원을 놓는다 */
   release(): void { this.disposeStock(); this.stock = null; }
 
+  private dropCoarse(): void {
+    try { this.coarse?.dispose(); } catch { /* 메모리 부족으로 멈춘 WebAssembly 객체 */ }
+    this.coarse = null;
+  }
+
   private disposeStock(): void {
+    this.dropCoarse();
     if (!isGpuStock(this.stock) && !SimEngine.isSolid(this.stock)) return;
     try { this.stock.dispose(); } catch { /* 메모리 부족으로 멈춘 WebAssembly 객체는 놓지 못할 수 있다 */ }
   }
@@ -269,6 +291,10 @@ export class SimEngine {
     this.snapshots.clear();
     this.snapBytes = 0;
     this.cutIdx = 0;
+    this.dropCoarse();
+    this.zones = Array.from({ length: REFINE_ZONES }, () => 0);
+    this.zoneSnaps.clear();
+    this.roughSeq = undefined;
     this.stock?.reset();
   }
 
@@ -337,9 +363,74 @@ export class SimEngine {
     this.targetId = id;
     if (show && (this.enabled || this.loading)) this.showProgress = true;   // 라이브러리를 불러오는 중에 온 요청도 진행률을 알린다
     if (this.target === seq && !show) { if (!this.running && !this.loading) { this.ackId = id; this.postStatus(); } return; }
+    if (this.target !== seq) { this.targetAt = performance.now(); this.roughSeq = undefined; }
     this.target = seq;
     if (this.enabled) void this.pump();
     else if (!this.loading) { this.ackId = id; this.postStatus(); }
+  }
+
+  /** 밀링 솔리드를 조금 깎는다(한 번에 LATHE_MESH_SLICE_MS 안팎). 모든 구역이 목표까지 왔으면 true */
+  private meshStep(stock: MeshStock, sp: SimProgram, want: number): boolean {
+    const z = this.zones, tilted = sp.engine === 'voxel';
+    const cut = (s: MeshStock, from: number, chunk: number, zone: number): number => {
+      let end = Math.min(want, from + chunk);
+      for (const pos of sp.snapPositions) if (pos > from && pos < end) { end = pos; break; }
+      s.cutRange(sp.seg, sp.tools as never, from, end, tilted ? sp.axes0 : null, tilted ? sp.axes1 : null, zone);
+      return end;
+    };
+    const paced = (chunk: number, max: number, run: () => void): number => {
+      const t0 = performance.now();
+      run();
+      const ms = performance.now() - t0;
+      return ms > LATHE_MESH_SLICE_MS ? Math.max(8, chunk >> 1) : ms < LATHE_MESH_SLICE_MS / 4 ? Math.min(max, chunk * 2) : chunk;
+    };
+    z.forEach((at, k) => {
+      if (at <= want) return;
+      // 뒤로: 이 구역의 가장 가까운 스냅샷에서 다시 시작
+      let best = 0;
+      for (const [pos, list] of this.zoneSnaps) if (pos <= want && pos > best && list[k]) best = pos;
+      stock.restoreZone(k, best ? this.zoneSnaps.get(best)![k]! : null);
+      z[k] = best;
+      this.dirty = true;
+    });
+    if (this.coarse && this.coarseIdx > want) this.dropCoarse();
+    this.cutIdx = Math.min(...z);
+    if (this.cutIdx === want) { this.dropCoarse(); return true; }
+    this.dirty = true;
+    if (!this.coarse && want - this.cutIdx >= REFINE_MIN_SEGMENTS) { this.coarse = stock.coarse(); this.coarseIdx = this.coarseFrom = this.cutIdx; }
+    if (this.coarse && this.coarseIdx < want) {
+      this.coarseChunk = paced(this.coarseChunk, MESH_CHUNK_MAX, () => { this.coarseIdx = cut(this.coarse!, this.coarseIdx, this.coarseChunk, -1); });
+      return false;
+    }
+    if (this.coarse && this.roughSeq !== this.target && (this.showProgress || performance.now() - this.targetAt >= ROUGH_SETTLE_MS)) { this.postRough(stock, want); return false; }
+    const k = z.findIndex((at) => at < want);
+    if (sp.snapPositions.includes(z[k]!) && z[k]! > 0) {
+      const list = this.zoneSnaps.get(z[k]!) ?? [];
+      const bytes = stock.cellCount() * 60 / REFINE_ZONES;
+      if (!list[k] && this.snapBytes + bytes <= SNAPSHOT_MEMORY_BYTES) { list[k] = stock.snapshotZone(k); this.zoneSnaps.set(z[k]!, list); this.snapBytes += bytes; }
+    }
+    this.meshChunk = paced(this.meshChunk, MESH_CHUNK_MAX, () => { z[k] = cut(stock, z[k]!, this.meshChunk, k); });
+    // 구역 하나를 다 다듬을 때마다 화면을 바꾼다(마지막 구역은 끝맺음에서 보낸다)
+    if (z[k] === want && this.coarse && this.roughSeq === this.target && z.some((at) => at < want)) this.postRough(stock, want);
+    this.cutIdx = Math.min(...z);
+    return false;
+  }
+
+  /** 아직 다 다듬지 않은 형상을 보낸다: 끝난 구역은 고른 오차, 나머지는 거친 솔리드 */
+  private postRough(stock: MeshStock, want: number): void {
+    this.roughSeq = this.target;
+    this.hasMesh = true;
+    this.lastMesh = performance.now();
+    const m = stock.buildMesh((id) => toolColorForIndex(id), this.zones.map((at) => (at === want ? null : this.coarse)));
+    this.statusId = this.targetId;
+    this.post({ t: 'mesh', mesh: m, status: this.status() }, [m.positions.buffer, m.colors.buffer, m.indices.buffer, m.edges.buffer] as Transferable[]);
+  }
+
+  private meshPct(want: number): number {
+    const span = Math.max(1, want - (this.coarse ? this.coarseFrom : 0));
+    const rough = this.coarse ? (this.coarseIdx - this.coarseFrom) / span : 1;
+    const fine = this.zones.reduce((n, at) => n + Math.max(0, at - (this.coarse ? this.coarseFrom : 0)) / span, 0) / this.zones.length;
+    return this.coarse ? ROUGH_SHARE * rough + (1 - ROUGH_SHARE) * fine : fine;
   }
 
   private async pump(): Promise<void> {
@@ -352,6 +443,20 @@ export class SimEngine {
       while (this.stock && this.program && this.enabled) {
         const stock = this.stock, program = this.program;
         const want = this.targetIndex();
+        if (stock instanceof MeshStock && this.quiet) {
+          let done: boolean;
+          try { done = this.meshStep(stock, program as SimProgram, want); }
+          catch (e) { this.leaveSolid(e); runFrom = 0; continue; }
+          if (done) break;
+          const now = performance.now();
+          if (now - this.lastYield > 30) {
+            if (this.statusId !== this.targetId || (!this.showProgress && now - this.lastStatus > 250)) { this.lastStatus = now; this.postStatus(); }
+            if (this.showProgress) this.post({ t: 'progress', busy: true, pct: Math.min(1, this.meshPct(want)) });
+            await new Promise<void>((r) => setTimeout(r, 0));
+            this.lastYield = performance.now();
+          }
+          continue;
+        }
         if (want < this.cutIdx) runFrom = 0;
         if (want < this.cutIdx) {
           // 뒤로: 가장 가까운 스냅샷에서 다시 시작

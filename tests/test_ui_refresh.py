@@ -110,14 +110,20 @@ def test_viewer_applies_and_saves_line_width(window, fake_viewer_settings):
     window.set_mode('viewer')
     items = [item for items in viewer.plot_items.values() for item in items]
     assert items
-    assert {round(item.width, 3) for item in items} <= {1.5, 2.5}
+    assert {round(item.width, 3) for item in items} <= {1.25, 2.5}
 
     viewer.set_toolpath_line_width_pct(10)
-    assert {round(item.width, 3) for item in items} == {1.0}
+    assert {round(item.width, 3) for item in items} == {0.5, 1.0}
     assert fake_viewer_settings['toolpath_line_width_pct'] == 10
 
     viewer.set_toolpath_line_width_pct(100)
-    assert {round(item.width, 3) for item in items} <= {1.65, 2.75}
+    assert {round(item.width, 3) for item in items} <= {1.375, 2.75}
+
+
+def test_overlapping_rapids_start_dashes_from_the_same_end():
+    viewer_module = pytest.importorskip('nc_viewer_widget')
+    out = viewer_module.aligned_dash_segments([(0, 0, 5), (10, 0, 5), (10, 0, 5), (0, 0, 5), (3, 3, 9), (3, 3, 1)])
+    assert out.tolist() == [[0, 0, 5], [10, 0, 5], [0, 0, 5], [10, 0, 5], [3, 3, 1], [3, 3, 9]]
 
 
 def test_saved_line_width_is_restored_and_used_for_new_paths(window, fake_viewer_settings):
@@ -128,11 +134,17 @@ def test_saved_line_width_is_restored_and_used_for_new_paths(window, fake_viewer
         assert viewer.toolpath_line_width_pct == 50
         viewer.set_source_text(PROGRAM)
         widths = {round(item.width, 3) for items in viewer.plot_items.values() for item in items}
-        expected = {round(viewer_module.toolpath_line_width(b, 50), 3) for b in (1.5, 2.5)}
+        expected = {round(viewer_module.toolpath_line_width(b, 50), 3) for b in (2.5,)}
+        expected |= {round(viewer_module.toolpath_line_width(2.5, 50) * 0.5, 3)}      # 급속(G00)은 절반 굵기
         assert widths and widths <= expected
-        # 재생 궤적(PG 매칭)도 같은 비율을 따른다(기준 3.5 / 급속 1.5).
+        # 재생 궤적(PG 매칭)도 같은 비율을 따른다(기준 3.5, 급속은 그 절반).
         assert viewer.update_trace_item(0, [(0, 0, 0), (1, 0, 0)], 'G01', (1.0, 0.0, 0.0))
         assert viewer.dynamic_trace_items[0].width == pytest.approx(viewer_module.toolpath_line_width(3.5, 50))
+        assert not viewer.dynamic_trace_items[0].sp_dashed
+        assert viewer.update_trace_item(1, [(0, 0, 0), (1, 0, 0)], 'G00', (1.0, 0.0, 0.0))
+        rapid = viewer.dynamic_trace_items[1]
+        assert rapid.sp_dashed and tuple(rapid.color)[:3] == (1.0, 0.0, 0.0)
+        assert rapid.width == pytest.approx(viewer_module.toolpath_line_width(3.5, 50) * 0.5)
         viewer.set_toolpath_line_width_pct(90)
         assert viewer.dynamic_trace_items[0].width == pytest.approx(3.5)
     finally:

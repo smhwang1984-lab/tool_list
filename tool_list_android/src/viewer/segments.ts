@@ -5,6 +5,16 @@ export const TOOL_COLOR_MAPS: readonly (readonly [number, number, number])[] = [
   [1.0, 0.45, 0.10], [0.0, 0.70, 1.0], [0.20, 0.90, 0.25], [1.0, 0.25, 0.65], [0.95, 0.85, 0.10], [0.60, 0.35, 1.0],
   [0.00, 0.85, 0.70], [1.0, 0.55, 0.00], [0.65, 0.85, 1.0], [0.90, 0.45, 0.95], [0.45, 1.0, 0.45], [1.0, 0.80, 0.55],
 ];
+/** 선분마다 늘 같은 쪽 끝점에서 점선이 시작하게 순서를 맞춘다 — 같은 자리를 왕복해도 실선처럼 겹치지 않는다(원본 aligned_dash_segments) */
+export function alignDashes(pos: readonly number[]): Float32Array {
+  const out = new Float32Array(pos);
+  for (let i = 0; i + 5 < out.length; i += 6) {
+    const d = [0, 1, 2].map((c) => Math.round((pos[i + 3 + c]! - pos[i + c]!) * 1e4)).find((v) => v !== 0) ?? 0;
+    if (d < 0) for (let c = 0; c < 3; c++) { out[i + c] = pos[i + 3 + c]!; out[i + 3 + c] = pos[i + c]!; }
+  }
+  return out;
+}
+
 export const RAPID_MOVE_COLOR: readonly [number, number, number] = [1.0, 0.0, 0.0];
 export const toolColorForIndex = (i: number): readonly [number, number, number] => TOOL_COLOR_MAPS[i % TOOL_COLOR_MAPS.length]!;
 export const cssColor = (c: readonly number[]): string =>

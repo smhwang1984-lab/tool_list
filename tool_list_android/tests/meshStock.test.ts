@@ -7,7 +7,7 @@ import type { ManifoldToplevel } from 'manifold-3d';
 import { processNcLines } from '../src/core/toolpath';
 import { buildSimProgram, toolpathBounds } from '../src/sim/segments';
 import { toolShapeFromValues, type ToolValues } from '../src/sim/toolShape';
-import { circleSegments, loadMeshModule, mergeCollinear, MeshStock, ToolSolid } from '../src/sim/meshStock';
+import { circleSegments, loadMeshModule, mergeCollinear, MESH_CHORD_TOL, MeshStock, REFINE_ZONES, ToolSolid } from '../src/sim/meshStock';
 import { dialogResolutionKey, meshTolOf, normalizeResolutionKey, RES_MESH_KEYS, resolutionLabel, simResolutionOf } from '../src/sim/resolutionKeys';
 
 const DIR = join(__dirname, 'golden', 'mesh');
@@ -101,6 +101,19 @@ describe('초고정밀 엔진 골든', () => {
         expect(Math.abs(other.volume() / volume - 1), `오차 ${tol}`).toBeLessThan(1e-6);
         other.dispose();
       }
+      // v2.7.0: 스레드·구역으로 나눠 따로 깎아도 합치면 같은 형상이다
+      let split = 0, warned = 0;
+      for (let i = 0; i < 2; i++) {
+        const part = new MeshStock(M, b, !g.tilted, MESH_CHORD_TOL, { i, n: 2 });
+        const rough = part.coarse();
+        for (let zone = REFINE_ZONES - 1; zone >= 0; zone--) part.cutRange(prog.seg, prog.tools, 0, n, g.tilted ? prog.axes0 : null, g.tilted ? prog.axes1 : null, zone);
+        expect(rough.anyCut()).toBe(false);
+        split += part.volume();
+        warned += part.rapidWarnings.length;
+        rough.dispose(); part.dispose();
+      }
+      expect(Math.abs(split - stock.volume()) / g.volume).toBeLessThan(1e-9);
+      expect(warned > 0).toBe(g.rapid_warnings.length > 0);
       expect(stock.rapidWarnings.map((w) => [w.src, w.seq])).toEqual(g.rapid_warnings);
       // 공구 색별 표면적
       const mesh = stock.buildMesh(() => [1, 1, 1]);
@@ -117,8 +130,8 @@ describe('초고정밀 엔진 골든', () => {
         for (let f = 0; f < T.length / 3; f++) {
           const a = T[f * 3]!, bb = T[f * 3 + 1]!, c = T[f * 3 + 2]!;
           let seam = false;
-          for (const [axis, edges] of [[0, stock.tileX], [1, stock.tileY]] as [number, number[]][]) for (let k = 1; k < edges.length - 1; k++) {
-            if ([a, bb, c].every((v) => Math.abs(V[v * np + axis]! - edges[k]!) < 1e-6)) seam = true;
+          for (const [axis, edges] of [[0, stock.tileX], [1, stock.tileY], [2, stock.tileZ]] as [number, number[]][]) for (let k = 1; k < edges.length - 1; k++) {
+            if ([a, bb, c].every((v) => Math.abs(V[v * np + axis]! - edges[k]!) < 1e-5)) seam = true;
           }
           if (seam) continue;
           const ux = V[bb * np]! - V[a * np]!, uy = V[bb * np + 1]! - V[a * np + 1]!, uz = V[bb * np + 2]! - V[a * np + 2]!;

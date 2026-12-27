@@ -171,7 +171,7 @@ def main(argv):
         stock.cut_batch(seg['p0'][:n], seg['p1'][:n], viewer._sim_tools, seg['slot'][:n], seg['rapid'][:n],
                         seg['color'][:n], src_lines=seg['src'][:n], seqs=seg['seq1'][:n], **extra)
         areas = {}
-        for V, F, cids in stock._raw_tiles():
+        for V, F, cids in (stock._raw_mesh(),):
             keep = stock._seam_mask(V, F)
             tri = V[F[keep]]
             area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)

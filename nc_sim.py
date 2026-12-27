@@ -22,6 +22,7 @@ Qt에 의존하지 않는 순수 numpy 모듈이다. STOCK을 Z-map(XY 격자마
 from __future__ import annotations
 
 import os
+import threading
 import re
 import struct
 
@@ -308,6 +309,7 @@ DEPTH_COLOR_STOPS = ((1.00, 0.94, 0.58), (0.62, 0.90, 0.62), (0.52, 0.76, 1.00))
 
 _numba_module = None
 _numba_tried = False
+_numba_lock = threading.Lock()
 
 
 def _load_numba():
@@ -315,15 +317,27 @@ def _load_numba():
     global _numba_module, _numba_tried
     if _numba_tried:
         return _numba_module
-    _numba_tried = True
-    if os.environ.get('NC_SIM_NUMBA', '1').strip() == '0':
-        return None
-    try:
-        import nc_sim_numba
-        _numba_module = nc_sim_numba
-    except Exception:
-        _numba_module = None
+    with _numba_lock:                   # 다른 스레드가 불러오는 중이면 끝나기를 기다린다
+        if not _numba_tried:
+            if os.environ.get('NC_SIM_NUMBA', '1').strip() != '0':
+                try:
+                    import nc_sim_numba
+                    _numba_module = nc_sim_numba
+                except Exception:
+                    _numba_module = None
+            _numba_tried = True
     return _numba_module
+
+
+def numba_loaded():
+    """불러오기를 마쳤는가(쓸 수 없다고 판명된 것도 마친 것이다)."""
+    return _numba_tried
+
+
+def preload_numba():
+    """v3.3.0: 첫 불러오기(1~8초)가 재생 첫 틱에 화면을 멈추지 않게 뒤에서 미리 한다."""
+    if not _numba_tried:
+        threading.Thread(target=_load_numba, name='nc-numba-preload', daemon=True).start()
 
 
 def numba_available():

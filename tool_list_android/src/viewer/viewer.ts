@@ -26,9 +26,13 @@ import { cutGroups, groupAt, type CutGroup } from './entryArrow';
 import { buildToolGeometry } from './toolMesh';
 import { toolShapeFromValues, type ToolValues } from '../sim/toolShape';
 import type { Solid } from '../core/holderSpec';
-import { RAPID_MOVE_COLOR, sceneBounds, segmentBuckets, toolColorForIndex } from './segments';
+import { alignDashes, RAPID_MOVE_COLOR, sceneBounds, segmentBuckets, toolColorForIndex } from './segments';
 
-const RAPID_LINE_BASE_WIDTH = 1.5;
+/** 원본 v3.3.0: 급속(G00) 선은 설정된 절삭 경로선 굵기의 50%, 빨간 점선 */
+const RAPID_WIDTH_RATIO = 0.5;
+const RAPID_DASH_PX = 5;
+/** 재생 배속 N에서 인덱스 회전 한 번의 상한 = 이 값 / N 초(원본 INDEX_TURN_SECONDS_X1) */
+const INDEX_TURN_SECONDS_X1 = 100;
 const TRACE_CUT_LINE_BASE_WIDTH = 3.5;
 const ZOOM_TO_FIT_MARGIN = 1.25;
 const FALLBACK_DISTANCE = 200;
@@ -355,7 +359,8 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
     if (biggest < 0.05) { tableDisp = target; paintRotInfo(); return; }
     tableStart = tableDisp;
     tableDelta = d;
-    tableDur = biggest / Math.max(1, rotarySpeed);
+    // 원본 v3.3.0: 높은 배속에서는 인덱스 회전 한 번의 시간에 상한을 둔다(500배속 0.2초)
+    tableDur = Math.min(biggest / Math.max(1, rotarySpeed), INDEX_TURN_SECONDS_X1 / Math.max(1, Number(speedSel.value)));
     tableElapsed = 0;
     paintRotInfo();
   };
@@ -438,7 +443,7 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
     return found;
   };
   let processes: ProcessObjects[] = [];
-  const materials: { m: LineMaterial; base: number }[] = [];
+  const materials: { m: LineMaterial; base: number; ratio: number }[] = [];
 
   // ---------------------------------------------------------------- 화면 겹침(오버레이)
   const projBar = el('div', { class: 'v-proj' });
@@ -740,8 +745,15 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
     camera.lookAt(center);
     clampRange();
     camera.updateProjectionMatrix();
+    paintDash();
     updateCube();
     dirty = true;
+  };
+  /** 점선 간격을 화면 픽셀 기준으로 맞춘다 — 확대·축소해도 같은 간격으로 보인다 */
+  const paintDash = (): void => {
+    const mm = 2 * camera.position.distanceTo(center) * Math.tan((Math.max(fovDeg, 1) * Math.PI) / 360);
+    const scale = Math.max(1, host.clientHeight) / Math.max(mm, 1e-6);
+    for (const { m } of materials) if (m.dashed) m.dashScale = scale;
   };
   const distanceForRadius = (r: number, w: number, h: number): number => {
     if (!r || r <= 0) return FALLBACK_DISTANCE;
@@ -1020,13 +1032,25 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
     entryGroups = new Map();
     materials.length = 0;
   };
-  const makeLines = (pos: number[], color: readonly number[], base: number): LineSegments2 => {
+  const makeLines = (pos: number[], color: readonly number[], base: number, rapid = false): LineSegments2 => {
     const geom = new LineSegmentsGeometry();
-    geom.setPositions(new Float32Array(pos));
-    const mat = new LineMaterial({ color: rgb(color), linewidth: lineWidth(base), worldUnits: false, depthTest: false, transparent: true });
+    geom.setPositions(rapid ? alignDashes(pos) : new Float32Array(pos));
+    const mat = new LineMaterial({ color: rgb(color), linewidth: lineWidth(base) * (rapid ? RAPID_WIDTH_RATIO : 1), worldUnits: false, depthTest: false, transparent: true, dashed: rapid, dashSize: RAPID_DASH_PX, gapSize: RAPID_DASH_PX });
     mat.resolution.set(Math.max(1, host.clientWidth), Math.max(1, host.clientHeight));
-    materials.push({ m: mat, base });
+    materials.push({ m: mat, base, ratio: rapid ? RAPID_WIDTH_RATIO : 1 });
     const obj = new LineSegments2(geom, mat);
+    if (rapid) {
+      // 점선 위상을 선 위의 위치로 정한다 — 같은 직선에 겹친 급속들이 서로의 빈칸을 메우지 않는다
+      obj.computeLineDistances();
+      const d = (geom.attributes.instanceDistanceStart as THREE.InterleavedBufferAttribute).data;
+      const p = (geom.attributes.instanceStart as THREE.InterleavedBufferAttribute).data.array;
+      for (let i = 0; i < d.array.length; i += 2) {
+        const o = i * 3, len = d.array[i + 1]! - d.array[i]!;
+        const at = len > 0 ? [0, 1, 2].reduce((n, c) => n + p[o + c]! * (p[o + 3 + c]! - p[o + c]!), 0) / len : 0;
+        d.array[i] = at; d.array[i + 1] = at + len;
+      }
+      d.needsUpdate = true;
+    }
     obj.frustumCulled = false;
     return obj;
   };
@@ -1046,9 +1070,9 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
       const entry: ProcessObjects = { key, index: idx, objs: [], trace: [], buckets: [] };
       entry.buckets.push({ pos: buckets.rapid, seqs: buckets.rapidSeq }, { pos: buckets.cut, seqs: buckets.cutSeq });
       if (buckets.rapid.length) {
-        const o = makeLines(buckets.rapid, RAPID_MOVE_COLOR, RAPID_LINE_BASE_WIDTH);
+        const o = makeLines(buckets.rapid, RAPID_MOVE_COLOR, CUT_LINE_BASE_WIDTH, true);
         entry.objs.push(o); group.add(o);
-        const t = makeLines(buckets.rapid, RAPID_MOVE_COLOR, RAPID_LINE_BASE_WIDTH + 1);
+        const t = makeLines(buckets.rapid, RAPID_MOVE_COLOR, TRACE_CUT_LINE_BASE_WIDTH, true);
         t.visible = false; entry.trace.push({ obj: t, seqs: buckets.rapidSeq }); group.add(t);
       }
       if (buckets.cut.length) {
@@ -1305,7 +1329,7 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
     paintTrail();
     paintMore();
     if (changed) { tableGoal = null; tableDisp = null; showSeq(seqNow, false); }
-    for (const { m, base } of materials) m.linewidth = toolpathLineWidth(base, s.lineWidthPct);
+    for (const { m, base, ratio } of materials) m.linewidth = toolpathLineWidth(base, s.lineWidthPct) * ratio;
     applyMarkerScale();
     apply();
   });

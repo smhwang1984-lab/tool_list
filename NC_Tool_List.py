@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import tempfile
 import threading
 import traceback
@@ -36,7 +37,7 @@ import sumpath_license
 import third_party_notices
 
 
-APP_VERSION = '3.2.0'
+APP_VERSION = '3.3.0'
 APP_NAME = 'Sum Path'
 APP_BUILD_DATE = '2026-12-27'
 APP_CREATOR = 'Hwang.seonmun'
@@ -3316,6 +3317,7 @@ else:
             self.play_timer.timeout.connect(self._playback_tick)
             self.play_speed = self._load_playback_speed()
             self._play_carry = 0.0
+            self._play_clock = None       # 앞 틱의 시각(v3.3.0)
             # v2.2.5: G4 휴즈 줄에서 실제로 멈춰 있을 남은 시간(초). 배속과
             # 무관하게 지령 시간 그대로 멈춘다(G4 X1.0/P1000 = 1초, P500 = 0.5초).
             self._dwell_remaining = 0.0
@@ -4288,6 +4290,8 @@ else:
             '  그 값으로 채웁니다(숫자만 T W L 순서로 적어도 됩니다). 첫 공구 교환/이동 전까지의\n'
             '  주석만 읽습니다. 칸은 고칠 수 있고, "주석 값 다시 불러오기"로 되돌립니다.\n'
             '  주석이 없으면 이전처럼 직접 입력합니다. 주석에서 가져온 치수는 저장하지 않습니다.\n'
+            '  실시간 형상 재생 중에는 가벼운 형상을 보이고, 멈추면 솔리드로 채웁니다. 이동이 많으면 거친 솔리드를 먼저 보인 뒤\n'
+            '  고른 해상도까지 구역별로 다듬습니다. 급속이송(G00)은 빨간 점선이고, 굵기는 설정한 경로선 굵기의 절반입니다.\n'
             '\n'
             '■ 선반 소재 설정 (Viewer 모드 선반, "소재" 버튼)\n'
             '  해상도는 초고정밀(솔리드)의 형상 오차 0.2 / 0.1 / 0.05 / 0.01 / 0.005 mm 중에서 고릅니다(클수록 빠름, 밀링도 같음).\n'
@@ -5454,6 +5458,7 @@ else:
             if self.current_mode != 'viewer' or not getattr(self.viewer, 'pg_match_mode', False):
                 return
             self._play_carry = 0.0
+            self._play_clock = None
             self._dwell_remaining = 0.0
             if hasattr(self.viewer, 'clear_collision_stop'):
                 self.viewer.clear_collision_stop()
@@ -5507,7 +5512,12 @@ else:
                 self.pause_playback()
                 return
             current_seq = self.playback_seq
+            # v3.3.0: 화면 갱신 때문에 틱이 늦어지면 실제로 지난 시간만큼 전진한다(배속이 느려지지 않게, 최대 0.25초)
             interval_sec = self.play_timer.interval() / 1000.0
+            now, last = time.monotonic(), self._play_clock
+            self._play_clock = now
+            if last is not None:
+                interval_sec = max(interval_sec, min(now - last, 0.25))
             if self._dwell_remaining > 0.0:
                 # v2.2.5: G4 휴즈 중 — 그 줄에 머문다.
                 self._dwell_remaining -= interval_sec

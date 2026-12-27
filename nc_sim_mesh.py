@@ -12,7 +12,7 @@ display_mesh / to_mesh / rapid_cut_warnings ...)만 지켜서 뷰어가 엔진�
      앞을 보는 면은 끝점으로, 뒤를 보는 면은 시작점에 두고, 두 무리의 경계(실루엣) 모서리를 d 방향으로
      늘인 사각형으로 이어 붙이면 닫힌 다면체가 된다 — 볼록 껍질 계산 없이 numpy로 바로 만든다.
   3) 소재(직육면체)에서 스윕들을 뺀다. 불리언은 오픈소스 Manifold(manifold3d, Apache-2.0)가 한다.
-     소재를 XY 타일로 나눠 타일마다 따로 빼서(스레드 병렬) 큰 프로그램도 계산량이 덜 불어나게 한다.
+     소재를 XYZ 타일로 나눠 타일마다 따로 빼서(스레드 병렬) 큰 프로그램도 계산량이 덜 불어나게 한다.
 
 공구 색: 스윕마다 Manifold 고유 ID를 붙여 두면, 불리언 뒤에도 각 삼각형이 어느 스윕의 면에서 왔는지
 남는다(run_original_id). 그래서 '그 면을 만든 공구'의 색으로 칠한다.
@@ -48,11 +48,18 @@ PATH_ARC_TOL = 0.005            # 툴패스가 원호를 나눌 때 이미 쓴 �
 MESH_MIN_SEGMENTS = 24          # 원 둘레 최소/최대 분할 수
 MESH_MAX_SEGMENTS = 160
 MESH_CHUNK_SEGMENTS = 192       # 취소·진행 확인 단위(선분 묶음 수)
-MESH_TILE_TARGET = 16           # 소재 긴 변을 이 수만큼 타일로 나눈다(짧은 변은 비율대로)
+# 불리언 한 번의 비용은 소재(타일) 메쉬 크기에 비례한다. 그래서 소재를 정육면체에 가까운 타일로 잘게 나눈다
+# (v3.3.0: Z 방향으로도 나눈다. 긴 5축 프로그램에서 절반 이하로 줄었다).
+MESH_TILE_TARGET = 1000         # 타일 수의 기준
 MESH_TILE_MIN_MM = 4.0          # 타일 한 변 최소 길이
-MESH_TILE_FLUSH = 256
-# 불리언 한 번의 비용은 소재(타일) 메쉬 크기에 비례한다. 그래서 타일을 잘게 나누고, 스윕을 타일마다 모았다가
-# 한꺼번에 빼서 같은 타일 메쉬를 되도록 적게 다시 계산한다.
+MESH_TILE_SHIFT = 0.0137        # 타일 경계를 어긋나게 하는 양(mm) — 딱 떨어지는 치수의 가공면이 경계와 겹치지 않게 한다
+MESH_BATCH_SWEEPS = 1024        # 스윕을 이만큼, 또는 삼각형 MESH_BATCH_TRIS만큼 만들 때마다 타일에서 뺀다(메모리 상한)
+MESH_BATCH_TRIS = 400_000
+# v3.3.0: 긴 계산은 공구 R과 원 둘레를 거칠게 나눈 솔리드를 먼저 만들어 보이고, 구역별로 고른 오차까지 바로잡는다.
+COARSE_TOL = 0.3
+COARSE_MIN_SEGMENTS = 8
+REFINE_MIN_SEGMENTS = 1500      # 이보다 긴 계산만 나눠서 보인다
+REFINE_ZONES = 4
 MESH_CREASE_DEG = 35.0          # 이 각도보다 꺾인 모서리에 선을 그린다
 MESH_RAPID_EPS = 1e-6           # 급속 이동이 이 부피(mm³)보다 많이 깎으면 경고
 MESH_LIGHT = (0.35, -0.45, 0.82)
@@ -91,7 +98,7 @@ def circle_segments(radius, tol=MESH_CHORD_TOL):
     ratio = max(-1.0, min(1.0, 1.0 - tol / radius))
     half = math.acos(ratio)
     n = int(math.ceil(math.pi / half)) if half > 1e-9 else MESH_MAX_SEGMENTS
-    n = max(MESH_MIN_SEGMENTS, min(MESH_MAX_SEGMENTS, n))
+    n = max(COARSE_MIN_SEGMENTS if tol >= COARSE_TOL else MESH_MIN_SEGMENTS, min(MESH_MAX_SEGMENTS, n))
     return int(math.ceil(n / 4.0) * 4)
 
 
@@ -332,37 +339,43 @@ class MeshStock:
 
     # -- 타일 ---------------------------------------------------------------
     def _tile_edges(self):
-        lx, ly = self.x1 - self.x0, self.y1 - self.y0
-        size = max(max(lx, ly) / MESH_TILE_TARGET, MESH_TILE_MIN_MM)
-        nx = max(1, int(round(lx / size)))
-        ny = max(1, int(round(ly / size)))
-        self.tile_x = np.linspace(self.x0, self.x1, nx + 1)
-        self.tile_y = np.linspace(self.y0, self.y1, ny + 1)
-        self._tb = np.array(self._tile_boxes(), dtype=np.float64).reshape(-1, 4)
+        lengths = [self.x1 - self.x0, self.y1 - self.y0, self.ztop - self.zlo]
+        size = max((lengths[0] * lengths[1] * lengths[2] / MESH_TILE_TARGET) ** (1.0 / 3.0), MESH_TILE_MIN_MM)
+        edges = []
+        for lo, length in zip((self.x0, self.y0, self.zlo), lengths):
+            n = max(1, int(math.floor(length / size + 0.5)))
+            axis = lo + length * np.arange(n + 1) / n
+            axis[1:-1] += MESH_TILE_SHIFT
+            axis[-1] = lo + length
+            edges.append(axis)
+        self.tile_x, self.tile_y, self.tile_z = edges
+        nx, ny, nz = (len(e) - 1 for e in edges)
+        k, j, i = (a.ravel() for a in np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing='ij'))
+        self._lo = np.column_stack([edges[0][i], edges[1][j], edges[2][k]])
+        self._hi = np.column_stack([edges[0][i + 1], edges[1][j + 1], edges[2][k + 1]])
 
-    def _tile_boxes(self):
-        boxes = []
-        for j in range(len(self.tile_y) - 1):
-            for i in range(len(self.tile_x) - 1):
-                boxes.append((self.tile_x[i], self.tile_x[i + 1], self.tile_y[j], self.tile_y[j + 1]))
-        return boxes
+    def zones(self, count=REFINE_ZONES):
+        """타일을 긴 변 방향으로 count개 구역으로 나눈 번호 목록 — 구역끼리는 따로 계산해도 결과가 같다."""
+        axis = int(np.argmax([self.x1 - self.x0, self.y1 - self.y0, self.ztop - self.zlo]))
+        order = np.argsort(self._lo[:, axis], kind='stable')
+        return [np.sort(part) for part in np.array_split(order, min(count, len(order)))]
 
     def reset(self):
         self.tiles = []
         self._stock_id = None
-        for (xa, xb, ya, yb) in self._tile_boxes():
-            box = _mf.Manifold.cube((xb - xa, yb - ya, self.ztop - self.zlo)).translate((xa, ya, self.zlo))
+        for lo, hi in zip(self._lo.tolist(), self._hi.tolist()):
+            box = _mf.Manifold.cube((hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])).translate(tuple(lo))
             box = box.as_original()
             if self._stock_id is None:
                 self._stock_id = int(box.original_id())
             self.tiles.append(box)
         self._stock_ids = {int(t.original_id()) for t in self.tiles}
-        self._pending = [[] for _ in self.tiles]
         self.id_color = {}                # Manifold 원본 ID → 공구 색 id
         self.rapid_cut_warnings = []
         self.cut_count = 0
         self._version = 0
         self._mesh_cache = None
+        self._raw_cache = {}              # id(타일) → (타일, 정점, 면) — 바뀌지 않은 타일은 다시 꺼내지 않는다
 
     # -- 정보 ---------------------------------------------------------------
     def cell_count(self):
@@ -392,7 +405,6 @@ class MeshStock:
     def restore(self, snap):
         tiles, ids, count = snap
         self.tiles = list(tiles)
-        self._pending = [[] for _ in self.tiles]
         self.id_color = dict(ids)
         self.cut_count = int(count)
         self._version += 1
@@ -404,9 +416,25 @@ class MeshStock:
         other.tiles = list(self.tiles)
         other.id_color = dict(self.id_color)
         other.rapid_cut_warnings = list(self.rapid_cut_warnings)
-        other._pending = [[] for _ in self.tiles]
         other._pool = None
+        other._raw_cache = dict(self._raw_cache)
         return other
+
+    def coarse_clone(self):
+        """지금까지 깎은 모양에서 이어서 거칠게 깎을 사본."""
+        other = self.clone()
+        other.tol = max(self.tol, COARSE_TOL)
+        other._solids = {}
+        return other
+
+    def adopt_tiles(self, other, which):
+        """다른 소재(같은 타일 나눔)의 타일 which를 가져온다."""
+        for idx in which:
+            self.tiles[int(idx)] = other.tiles[int(idx)]
+        self.id_color.update(other.id_color)
+        self.cut_count = max(self.cut_count, other.cut_count)
+        self._version += 1
+        self._mesh_cache = None
 
     # -- 공구 ---------------------------------------------------------------
     def _solid_for(self, tool, tall):
@@ -454,65 +482,70 @@ class MeshStock:
             self._pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
         return self._pool
 
-    def _tiles_hit(self, bbox):
-        tb = self._tb
+    def _tiles_hit(self, bbox, only=None):
         if bbox[2] >= self.ztop:
             return np.zeros(0, dtype=np.int64)
-        return np.nonzero((bbox[0] < tb[:, 1]) & (bbox[3] > tb[:, 0]) & (bbox[1] < tb[:, 3]) & (bbox[4] > tb[:, 2]))[0]
+        lo, hi = (self._lo, self._hi) if only is None else (self._lo[only], self._hi[only])
+        hit = np.nonzero((bbox[0] < hi[:, 0]) & (bbox[3] > lo[:, 0]) & (bbox[1] < hi[:, 1]) & (bbox[4] > lo[:, 1])
+                         & (bbox[2] < hi[:, 2]) & (bbox[5] > lo[:, 2]))[0]
+        return hit if only is None else only[hit]
 
-    def _queue(self, man, bbox):
-        """스윕을 겹치는 타일마다 쌓는다. 꽉 찬 타일이 생기면 그 타일들만 뺀다."""
-        full = []
-        for idx in self._tiles_hit(bbox):
-            lst = self._pending[idx]
-            lst.append(man)
-            if len(lst) >= MESH_TILE_FLUSH:
-                full.append(int(idx))
-        if full:
-            self._flush(full)
+    def _subtract(self, items, only=None, cancel=None):
+        """items: [(스윕, 상자, 급속인가)] — 타일마다 순서대로 뺀다. 급속마다 실제로 깎은 부피를 돌려준다.
 
-    def _flush(self, which=None):
-        """쌓인 스윕을 타일에서 뺀다(which=None이면 전부). 타일끼리는 서로 상관없어 스레드로 나눠 한다."""
-        if which is None:
-            which = [i for i, lst in enumerate(self._pending) if lst]
-        if not which:
-            return
+        v3.3.0: 급속도 타일 안에서 순서대로 판정한다. 전에는 급속을 만날 때마다 모든 타일의 계산을 끝내야 해서
+        급속이 많은 프로그램은 스레드가 거의 일하지 못했다(판정 결과는 같다)."""
+        jobs = {}
+        for n, (_man, bbox, _rapid) in enumerate(items):
+            for idx in self._tiles_hit(bbox, only):
+                jobs.setdefault(int(idx), []).append(n)
 
-        def work(idx):
-            # v3.0.2: 스윕을 하나씩 뺀다. 한꺼번에 넘기면 서로 겹친 스윕끼리의 합집합을 먼저 만들어 2~5배 느리다(결과 부피는 같다).
-            cur = self.tiles[idx]
-            for man in self._pending[idx]:
-                if cur.is_empty():
+        def work(job):
+            idx, order = job
+            cur, removed = self.tiles[idx], []
+            for n in order:
+                if cur.is_empty() or (cancel is not None and cancel()):
                     break
+                man, _bbox, rapid = items[n]
+                if rapid:
+                    volume = (cur ^ man).volume()
+                    if volume <= MESH_RAPID_EPS:
+                        continue
+                    removed.append((n, volume))
+                # v3.0.2: 스윕을 하나씩 뺀다. 한꺼번에 넘기면 겹친 스윕끼리의 합집합을 먼저 만들어 훨씬 느리다(결과 부피는 같다).
                 cur = cur - man
                 cur.status()
-            return idx, cur
+            return idx, cur, removed
 
-        pool = self._pool_get() if len(which) > 1 else None
-        results = list(pool.map(work, which)) if pool is not None else [work(i) for i in which]
-        for idx, res in results:
-            self.tiles[idx] = res
-            self._pending[idx] = []
+        todo = sorted(jobs.items(), key=lambda job: -len(job[1]))
+        pool = self._pool_get() if len(todo) > 1 else None
+        rapid_volume = {}
+        for idx, cur, removed in (pool.map(work, todo) if pool is not None else map(work, todo)):
+            self.tiles[idx] = cur
+            for n, volume in removed:
+                rapid_volume[n] = rapid_volume.get(n, 0.0) + volume
         self._version += 1
         self._mesh_cache = None
+        return rapid_volume
 
-    def _subtract(self, items):
-        """items: [(manifold, bbox)] — 바로 뺀다(쌓인 것도 함께)."""
-        for man, bbox in items:
-            self._queue(man, bbox)
-        self._flush()
-
-    def _removes_material(self, man, bbox):
-        for idx in self._tiles_hit(bbox):
-            inter = self.tiles[int(idx)] ^ man
-            if inter.volume() > MESH_RAPID_EPS:
-                return True
-        return False
+    def _near(self, P0, P1, tools, tool_idx, vertical, tall, only):
+        """이동마다 공구가 구역(only, None이면 소재 전체)에 닿을 수 있는가 — 넉넉한 상자로 본다."""
+        lo = self._lo[only].min(axis=0) if only is not None else self._lo.min(axis=0)
+        hi = self._hi[only].max(axis=0) if only is not None else self._hi.max(axis=0)
+        radius = np.array([0.0 if t is None else float(t.radius) for t in tools] + [0.0])
+        length = np.array([0.0 if t is None else float(t.cut_length) for t in tools] + [0.0])
+        slot = np.where((tool_idx >= 0) & (tool_idx < len(tools)), tool_idx, len(tools))
+        side = radius[slot] + np.where(vertical, 0.0, length[slot]) + 1e-3
+        up = np.inf if tall else radius[slot] + length[slot] + 1e-3
+        a, b = np.minimum(P0, P1), np.maximum(P0, P1)
+        down = np.where(vertical, 1e-3, side)
+        return ((a[:, 0] - side < hi[0]) & (b[:, 0] + side > lo[0]) & (a[:, 1] - side < hi[1]) & (b[:, 1] + side > lo[1])
+                & (a[:, 2] - down < hi[2]) & (b[:, 2] + up > lo[2]))
 
     def cut_batch(self, P0, P1, tools, tool_idx, rapid, color, src_lines=None, seqs=None,
                   cancel=None, progress=None, chunk=MESH_CHUNK_SEGMENTS, use_numba=None,
-                  axes0=None, axes1=None):
-        """ZMapStock.cut_batch와 같은 약속(+ 공구 축 axes0/axes1, None이면 +Z).
+                  axes0=None, axes1=None, only=None):
+        """ZMapStock.cut_batch와 같은 약속(+ 공구 축 axes0/axes1, None이면 +Z). only: 이 번호의 타일만 깎는다.
         돌려줌: 끝까지 했으면 True, 취소로 멈췄으면 False."""
         P0 = np.ascontiguousarray(P0, dtype=np.float64).reshape(-1, 3)
         P1 = np.ascontiguousarray(P1, dtype=np.float64).reshape(-1, 3)
@@ -543,53 +576,60 @@ class MeshStock:
             reach = max((float(t.cut_length) for t in tools if t is not None), default=0.0)
             groups = thin_path(P0, P1, groups, np.where(rapid | ~valid, -1, keys), thin, axes0, axes1, reach)
 
-        self._flush()
-        done_mark = 0
+        starts = np.array([s for s, _e in groups], dtype=np.int64)
+        ends = np.array([e - 1 for _s, e in groups], dtype=np.int64)
+        near = self._near(P0[starts], P1[ends], tools, tool_idx[starts], vertical[starts], tall, only) & valid[starts]
+        items, owner, tris, done_mark = [], [], 0, 0
+        warned = []
+
+        def subtract():
+            nonlocal items, owner, tris
+            volumes = self._subtract(items, only, cancel)
+            for n, (s, e) in enumerate(owner):
+                if items[n][2]:
+                    if volumes.get(n, 0.0) <= MESH_RAPID_EPS:
+                        continue
+                    for g in range(s, e):
+                        src = None if src_lines is None else src_lines[g]
+                        seq = None if seqs is None else seqs[g]
+                        warned.append((None if src is None else int(src), None if seq is None else int(seq)))
+                self.cut_count += 1
+            items, owner, tris = [], [], 0
+
         for gi, (s, e) in enumerate(groups):
             if gi % 16 == 0:
                 if cancel is not None and cancel():
-                    self._pending = [[] for _ in self.tiles]
                     return False
                 if progress is not None and gi and s - done_mark >= chunk:
                     progress(s, total)
                     done_mark = s
-            if not valid[s]:
+            if not near[gi]:
                 continue
             tool = tools[int(tool_idx[s])]
             p0, p1 = P0[s], P1[e - 1]
             if vertical[s]:
-                solid = self._solid_for(tool, tall)
-                man = self._sweep(solid, p0, p1, None, None)
+                man = self._sweep(self._solid_for(tool, tall), p0, p1, None, None)
             else:
-                solid = self._solid_for(tool, False)
-                man = self._sweep(solid, p0, p1, axes0[s], axes1[e - 1])
+                man = self._sweep(self._solid_for(tool, False), p0, p1, axes0[s], axes1[e - 1])
             if man.is_empty():
                 continue
             man = man.as_original()
             bbox = man.bounding_box()
             if bbox[2] >= self.ztop - 1e-9 or bbox[0] >= self.x1 or bbox[3] <= self.x0 \
-                    or bbox[1] >= self.y1 or bbox[4] <= self.y0:
+                    or bbox[1] >= self.y1 or bbox[4] <= self.y0 or bbox[5] <= self.zlo:
                 continue                                    # 소재 밖(허공) 이동
             self.id_color[int(man.original_id())] = int(color[s])
-            if rapid[s]:
-                self._flush()
-                if self._removes_material(man, bbox):
-                    for g in range(s, e):
-                        src = None if src_lines is None else src_lines[g]
-                        seq = None if seqs is None else seqs[g]
-                        self.rapid_cut_warnings.append((None if src is None else int(src),
-                                                        None if seq is None else int(seq)))
-                    self._subtract([(man, bbox)])
-                    self.cut_count += 1
-                continue
-            self._queue(man, bbox)
-            self.cut_count += 1
+            items.append((man, bbox, bool(rapid[s])))
+            owner.append((s, e))
+            tris += man.num_tri()
+            if len(items) >= MESH_BATCH_SWEEPS or tris >= MESH_BATCH_TRIS:
+                subtract()
         if cancel is not None and cancel():
-            self._pending = [[] for _ in self.tiles]
             return False
-        self._flush()
-        self._version += 1
-        self._mesh_cache = None
+        subtract()
+        if cancel is not None and cancel():
+            return False
+        self.rapid_cut_warnings.extend(warned)
         if progress is not None and done_mark < total:
             progress(total, total)
         return True
@@ -627,18 +667,28 @@ class MeshStock:
             out[run_index[k] // 3: run_index[k + 1] // 3] = cid
         return out
 
-    def _raw_tiles(self):
-        """타일마다 (verts float64, tris int64, 색 id) — 버전이 같으면 다시 계산하지 않는다."""
+    def _raw_mesh(self):
+        """모든 타일을 이어 붙인 (정점 float64, 면 int64, 색 id). 바뀌지 않은 타일은 전에 꺼낸 것을 쓴다."""
         cache = self._mesh_cache
-        if cache is not None and cache.get('version') == self._version and 'raw' in cache:
-            return cache['raw']
-        raw = []
+        if cache is not None and cache[0] == self._version:
+            return cache[1]
+        keep, verts, faces, cids, base = {}, [], [], [], 0
         for t in self.tiles:
-            mesh = t.to_mesh()
-            V = np.asarray(mesh.vert_properties, dtype=np.float64)[:, :3]
-            Fc = np.asarray(mesh.tri_verts, dtype=np.int64)
-            raw.append((V, Fc, self._face_color_ids(mesh)))
-        self._mesh_cache = {'version': self._version, 'raw': raw}
+            entry = self._raw_cache.get(id(t))
+            if entry is None or entry[0] is not t:
+                mesh = t.to_mesh()
+                entry = (t, np.asarray(mesh.vert_properties, dtype=np.float64)[:, :3].copy(),
+                         np.asarray(mesh.tri_verts, dtype=np.int64).copy(), self._face_color_ids(mesh))
+            keep[id(t)] = entry
+            if len(entry[2]):
+                verts.append(entry[1])
+                faces.append(entry[2] + base)
+                cids.append(entry[3])
+                base += len(entry[1])
+        self._raw_cache = keep
+        raw = (np.concatenate(verts), np.concatenate(faces), np.concatenate(cids)) if verts else (
+            np.zeros((0, 3)), np.zeros((0, 3), np.int64), np.zeros(0, np.int64))
+        self._mesh_cache = (self._version, raw)
         return raw
 
     def _face_palette(self, cids, verts_z, color_map, mode, default_color):
@@ -658,49 +708,38 @@ class MeshStock:
     def _seam_mask(self, V, Fc):
         """타일끼리 맞닿은 안쪽 경계면(화면에 보이면 안 되는 면)."""
         keep = np.ones(Fc.shape[0], dtype=bool)
-        tri = V[Fc]
-        for axis, edges in ((0, self.tile_x[1:-1]), (1, self.tile_y[1:-1])):
-            coords = tri[:, :, axis]
-            for edge in edges:
-                on = np.all(np.abs(coords - edge) < 1e-6, axis=1)
-                keep &= ~on
+        for axis, edges in enumerate((self.tile_x, self.tile_y, self.tile_z)):
+            if len(edges) <= 2:
+                continue
+            at = np.clip(np.searchsorted(edges, V[:, axis] + 1e-5) - 1, 0, len(edges) - 1)
+            on = (np.abs(V[:, axis] - edges[at]) < 1e-5) & (at > 0) & (at < len(edges) - 1)
+            seam = np.where(on, at, -1)[Fc]                     # 세 꼭짓점이 모두 같은 안쪽 경계 위
+            keep &= ~((seam[:, 0] >= 0) & (seam[:, 0] == seam[:, 1]) & (seam[:, 0] == seam[:, 2]))
         return keep
 
     def display_mesh(self, max_n=None, color_map=None, mode='tool',
                      default_color=nc_sim.DEFAULT_STOCK_COLOR, edges=True, quads_max=None):
         """화면용 (verts, faces, colors, edge_verts). 면마다 정점을 따로 둬서(평면 음영) 면 색이
         섞이지 않고, 빛 방향에 따른 밝기를 색에 구워 넣어 곡면이 보이게 한다."""
-        all_v, all_c, all_e = [], [], []
         light = np.asarray(MESH_LIGHT, dtype=np.float64)
         light /= np.linalg.norm(light)
-        for V, Fc, cids in self._raw_tiles():
-            if Fc.shape[0] == 0:
-                continue
-            keep = self._seam_mask(V, Fc) if len(self.tiles) > 1 else np.ones(Fc.shape[0], dtype=bool)
-            F = Fc[keep]
-            ci = cids[keep]
-            tri = V[F]                                            # (k, 3, 3)
-            n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-            n /= np.maximum(np.linalg.norm(n, axis=1), 1e-30)[:, None]
-            shade = MESH_SHADE_MIN + (1.0 - MESH_SHADE_MIN) * np.abs(n @ light)
-            if mode == 'depth':
-                zc = tri[:, :, 2].mean(axis=1)
-                rgba = self._face_palette(ci, zc, color_map, mode, default_color)
-            else:
-                rgba = self._face_palette(ci, None, color_map, mode, default_color)
-            rgba = np.array(rgba, dtype=np.float32, copy=True)
-            rgba[:, :3] *= shade[:, None].astype(np.float32)
-            all_v.append(tri.reshape(-1, 3).astype(np.float32))
-            all_c.append(np.repeat(rgba, 3, axis=0))
-            if edges:
-                all_e.append(crease_edges_tri(V, F, MESH_CREASE_DEG))
-        if not all_v:
+        V, Fc, cids = self._raw_mesh()
+        if Fc.shape[0] == 0:
             return (np.zeros((0, 3), np.float32), np.zeros((0, 3), np.int32),
                     np.zeros((0, 4), np.float32), np.zeros((0, 3), np.float32))
-        verts = np.concatenate(all_v)
-        colors = np.concatenate(all_c).astype(np.float32)
+        keep = self._seam_mask(V, Fc)
+        F, ci = Fc[keep], cids[keep]
+        tri = V[F]                                            # (k, 3, 3)
+        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        n /= np.maximum(np.linalg.norm(n, axis=1), 1e-30)[:, None]
+        shade = MESH_SHADE_MIN + (1.0 - MESH_SHADE_MIN) * np.abs(n @ light)
+        zc = tri[:, :, 2].mean(axis=1) if mode == 'depth' else None
+        rgba = np.array(self._face_palette(ci, zc, color_map, mode, default_color), dtype=np.float32, copy=True)
+        rgba[:, :3] *= shade[:, None].astype(np.float32)
+        verts = tri.reshape(-1, 3).astype(np.float32)
+        colors = np.repeat(rgba, 3, axis=0)
         faces = np.arange(verts.shape[0], dtype=np.int32).reshape(-1, 3)
-        edge_verts = np.concatenate(all_e).astype(np.float32) if all_e else np.zeros((0, 3), np.float32)
+        edge_verts = crease_edges_tri(V, F, MESH_CREASE_DEG) if edges else np.zeros((0, 3), np.float32)
         if edge_verts.shape[0] > 2 * nc_sim.SIM_EDGE_SEGMENT_LIMIT:
             keep = np.linspace(0, edge_verts.shape[0] // 2 - 1, nc_sim.SIM_EDGE_SEGMENT_LIMIT).astype(np.int64)
             edge_verts = edge_verts.reshape(-1, 2, 3)[keep].reshape(-1, 3)

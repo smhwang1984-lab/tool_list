@@ -3,7 +3,7 @@
 // Apache-2.0)을 쓴다. 데스크톱은 같은 라이브러리의 Python 판(manifold3d)이다. 공구 다면체·스윕 식을 바꾸면 두 곳을 함께 고친다.
 //   1) 공구(회전체, 팁 = 원점, 축 = +Z)를 현 오차 MESH_CHORD_TOL 안의 볼록 다면체로 만든다.
 //   2) 볼록 다면체의 직선 이동 스윕 = 민코프스키 합: 뒤를 보는 면은 시작점, 앞을 보는 면은 끝점, 실루엣 모서리는 사각형으로 잇는다.
-//   3) 소재(XY 타일로 나눈 직육면체)에서 스윕을 뺀다. 면마다 원본 ID 로 '그 면을 만든 공구'의 색을 안다.
+//   3) 소재(XYZ 타일로 나눈 직육면체)에서 스윕을 뺀다. 면마다 원본 ID 로 '그 면을 만든 공구'의 색을 안다.
 // WebAssembly 객체는 GC 가 치우지 않으므로 delete() 로 직접 놓는다(스냅샷이 쥔 타일은 남긴다).
 import type { ManifoldToplevel, Manifold as MManifold } from 'manifold-3d';
 import type { Bounds } from './stock';
@@ -24,10 +24,15 @@ export const WHOLE: StockPart = { i: 0, n: 1 };
 export const MESH_MIN_SEGMENTS = 24;
 export const MESH_MAX_SEGMENTS = 160;
 export const MESH_CHUNK_SEGMENTS = 192;
-export const MESH_TILE_TARGET = 16;
+// 원본 v3.3.0: 소재를 정육면체에 가까운 타일로 나눈다(Z 방향 포함). 경계는 조금 어긋나게 둬서 가공면과 겹치지 않게 한다.
+export const MESH_TILE_TARGET = 1000;
 export const MESH_TILE_MIN_MM = 4;
-/** 타일 하나에 이만큼 스윕이 모이면 그 타일에서 한 번에 뺀다(불리언 비용이 타일 메쉬 크기에 비례하므로) */
-export const MESH_TILE_FLUSH = 256;
+export const MESH_TILE_SHIFT = 0.0137;
+/** 긴 계산은 공구 R과 원 둘레를 거칠게 나눈 솔리드를 먼저 만들어 보이고, 구역별로 고른 오차까지 바로잡는다 */
+export const COARSE_TOL = 0.3;
+export const COARSE_MIN_SEGMENTS = 8;
+export const REFINE_MIN_SEGMENTS = 1500;
+export const REFINE_ZONES = 4;
 export const MESH_CREASE_DEG = 35;
 export const MESH_RAPID_EPS = 1e-6;
 export const MESH_LIGHT: readonly [number, number, number] = [0.35, -0.45, 0.82];
@@ -66,7 +71,7 @@ export function circleSegments(radius: number, tol = MESH_CHORD_TOL): number {
   const ratio = Math.max(-1, Math.min(1, 1 - tol / r));
   const half = Math.acos(ratio);
   let n = half > 1e-9 ? Math.ceil(Math.PI / half) : MESH_MAX_SEGMENTS;
-  n = Math.max(MESH_MIN_SEGMENTS, Math.min(MESH_MAX_SEGMENTS, n));
+  n = Math.max(tol >= COARSE_TOL ? COARSE_MIN_SEGMENTS : MESH_MIN_SEGMENTS, Math.min(MESH_MAX_SEGMENTS, n));
   return Math.ceil(n / 4) * 4;
 }
 
@@ -297,6 +302,8 @@ export function boxOf(v: Float32Array): { min: [number, number, number]; max: [n
 }
 type Item = { m: MManifold; box: { min: number[]; max: number[] } };
 
+interface MeshPart { positions: Float32Array; colors: Float32Array; edges: Float32Array }
+
 export class MeshStock {
   readonly isMesh = true;
   readonly x0: number; readonly x1: number; readonly y0: number; readonly y1: number;
@@ -305,16 +312,19 @@ export class MeshStock {
   readonly resolution: number;
   readonly nx = 0; readonly ny = 0;
   readonly tallTools: boolean;
-  tileX: number[]; tileY: number[];
+  readonly tileX: number[]; readonly tileY: number[]; readonly tileZ: number[];
+  /** 타일마다 속한 구역(0..REFINE_ZONES-1) — 구역끼리는 따로 깎아도 결과가 같다 */
+  readonly zoneOf: number[] = [];
   tiles: MManifold[] = [];
   idColor = new Map<number, number>();
   rapidWarnings: { src: number | null; seq: number | null }[] = [];
   cutCount = 0;
   private solids = new Map<string, ToolSolid>();
   private held = new Set<MManifold>();       // 스냅샷이 쥐고 있는 타일(지우면 안 된다)
-  private pending: MManifold[][] = [];        // 타일마다 아직 빼지 않은 스윕
-  private queued = new Set<MManifold>();      // pending 어딘가에 들어 있는 스윕(다 빼면 놓는다)
-  private tb: [number, number, number, number][] = [];
+  /** 타일 상자 [x0,y0,z0,x1,y1,z1] × 타일 수 */
+  private readonly tb: Float64Array;
+  private zoneBox: number[][] = [];
+  private raw = new Map<MManifold, MeshPart>();       // 바뀌지 않은 타일의 화면 메쉬
   private readonly m: ManifoldToplevel;
 
   /** part: 여러 계산 스레드로 나눌 때 이 소재가 맡은 타일 묶음(타일끼리는 서로 상관없다) */
@@ -323,45 +333,89 @@ export class MeshStock {
     this.resolution = tol;
     [this.x0, this.x1] = bounds.X; [this.y0, this.y1] = bounds.Y; [this.zlo, this.ztop] = bounds.Z;
     this.tallTools = tallTools;
-    const lx = this.x1 - this.x0, ly = this.y1 - this.y0;
-    const size = Math.max(Math.max(lx, ly) / MESH_TILE_TARGET, MESH_TILE_MIN_MM);
-    const nx = Math.max(1, Math.round(lx / size)), ny = Math.max(1, Math.round(ly / size));
-    this.tileX = Array.from({ length: nx + 1 }, (_, i) => this.x0 + (lx * i) / nx);
-    this.tileY = Array.from({ length: ny + 1 }, (_, j) => this.y0 + (ly * j) / ny);
-    this.tileX[nx] = this.x1; this.tileY[ny] = this.y1;
-    this.tb = this.tileBoxes();
+    const lo = [this.x0, this.y0, this.zlo], hi = [this.x1, this.y1, this.ztop];
+    const len = lo.map((v, a) => hi[a]! - v);
+    const size = Math.max(Math.cbrt((len[0]! * len[1]! * len[2]!) / MESH_TILE_TARGET), MESH_TILE_MIN_MM);
+    const cut = lo.map((v, a) => {
+      const n = Math.max(1, Math.floor(len[a]! / size + 0.5));
+      return Array.from({ length: n + 1 }, (_, i) => (i === n ? hi[a]! : v + (len[a]! * i) / n + (i ? MESH_TILE_SHIFT : 0)));
+    });
+    [this.tileX, this.tileY, this.tileZ] = [cut[0]!, cut[1]!, cut[2]!];
+    // 긴 변 방향으로 띠를 만들어 스레드가 번갈아 맡고, 스레드 안에서는 띠 하나가 구역 하나다 — 스윕 하나가 되도록 적은 스레드에 닿는다
+    const long = len.indexOf(Math.max(...len));
+    const bands = this.part.n * REFINE_ZONES, layers = cut[long]!.length - 1;
+    const boxes: number[] = [];
+    for (let k = 0; k < this.tileZ.length - 1; k++) for (let j = 0; j < this.tileY.length - 1; j++) for (let i = 0; i < this.tileX.length - 1; i++) {
+      const at = [i, j, k][long]!;
+      // 긴 변의 타일 수가 띠 수보다 적으면(정육면체에 가까운 작은 소재) 남는 띠가 없게 다른 방향도 섞는다
+      const band = layers >= bands ? Math.floor((at * bands) / layers) : (i + j + k) % bands;
+      if (band % this.part.n !== this.part.i) continue;
+      this.zoneOf.push(Math.floor(band / this.part.n));
+      boxes.push(this.tileX[i]!, this.tileY[j]!, this.tileZ[k]!, this.tileX[i + 1]!, this.tileY[j + 1]!, this.tileZ[k + 1]!);
+    }
+    this.tb = Float64Array.from(boxes);
+    for (let z = -1; z < REFINE_ZONES; z++) {
+      const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+      this.zoneOf.forEach((q, t) => { if (z < 0 || q === z) for (let a = 0; a < 3; a++) { b[a] = Math.min(b[a]!, this.tb[t * 6 + a]!); b[a + 3] = Math.max(b[a + 3]!, this.tb[t * 6 + a + 3]!); } });
+      this.zoneBox.push(b);
+    }
     this.reset();
-  }
-
-  private tileBoxes(): [number, number, number, number][] {
-    const out: [number, number, number, number][] = [];
-    for (let j = 0; j < this.tileY.length - 1; j++) for (let i = 0; i < this.tileX.length - 1; i++) if ((i + j * 2 + (j >> 1)) % this.part.n === this.part.i) out.push([this.tileX[i]!, this.tileX[i + 1]!, this.tileY[j]!, this.tileY[j + 1]!]);
-    return out;
   }
 
   private drop(t: MManifold): void { if (!this.held.has(t)) t.delete(); }
 
   reset(): void {
-    if (this.pending.length) this.discardPending();
     for (const t of this.tiles) this.drop(t);
     for (const t of this.held) t.delete();
     this.held.clear();
     this.tiles = [];
-    for (const [xa, xb, ya, yb] of this.tileBoxes()) {
-      const cube = this.m.Manifold.cube([xb - xa, yb - ya, this.ztop - this.zlo]);
-      const moved = cube.translate([xa, ya, this.zlo]);
-      cube.delete();
-      this.tiles.push(moved.asOriginal());
-      moved.delete();
-    }
-    this.pending = this.tiles.map(() => []);
+    this.raw.clear();
+    for (let i = 0; i < this.zoneOf.length; i++) this.tiles.push(this.block(i));
     this.idColor = new Map();
     this.rapidWarnings = [];
     this.cutCount = 0;
   }
 
+  /** 깎기 전의 타일 */
+  private block(i: number): MManifold {
+    const b = this.tb.subarray(i * 6, i * 6 + 6);
+    const cube = this.m.Manifold.cube([b[3]! - b[0]!, b[4]! - b[1]!, b[5]! - b[2]!]);
+    const moved = cube.translate([b[0]!, b[1]!, b[2]!]);
+    cube.delete();
+    const out = moved.asOriginal();
+    moved.delete();
+    return out;
+  }
+
+  /** 지금까지 깎은 모양에서 이어서 거칠게 깎을 소재. 타일을 따로 가지므로 서로 영향을 주지 않는다 */
+  coarse(): MeshStock {
+    const c = new MeshStock(this.m, { X: [this.x0, this.x1], Y: [this.y0, this.y1], Z: [this.zlo, this.ztop] }, this.tallTools, Math.max(this.resolution, COARSE_TOL), this.part);
+    for (const t of c.tiles) t.delete();
+    c.tiles = this.tiles.map((t) => t.translate([0, 0, 0]));
+    c.idColor = new Map(this.idColor);
+    c.cutCount = this.cutCount;
+    return c;
+  }
+
+  /** 구역 하나의 지금 모양(뒤로 갈 때 쓴다) */
+  snapshotZone(zone: number): MManifold[] {
+    const out = this.tiles.filter((_, i) => this.zoneOf[i] === zone);
+    for (const t of out) this.held.add(t);
+    return out;
+  }
+
+  /** 구역 하나를 스냅샷으로(null이면 깎기 전으로) 되돌린다 */
+  restoreZone(zone: number, snap: MManifold[] | null): void {
+    let k = 0;
+    this.zoneOf.forEach((z, i) => {
+      if (z !== zone) return;
+      const next = snap ? snap[k++]! : this.block(i);
+      if (this.tiles[i] !== next) { this.drop(this.tiles[i]!); this.tiles[i] = next; }
+    });
+  }
+
   /** 엔진이 놓을 때 */
-  dispose(): void { for (const t of this.tiles) this.drop(t); for (const t of this.held) t.delete(); this.held.clear(); this.tiles = []; for (const s of this.solids.values()) void s; this.solids.clear(); }
+  dispose(): void { for (const t of this.tiles) this.drop(t); for (const t of this.held) t.delete(); this.held.clear(); this.tiles = []; this.raw.clear(); this.solids.clear(); }
 
   cellCount(): number { let n = 0; for (const t of this.tiles) n += t.numTri(); return n; }
   triangleCount(): number { return this.cellCount(); }
@@ -374,7 +428,6 @@ export class MeshStock {
   }
 
   restore(s: Snap): void {
-    this.discardPending();
     for (const t of this.tiles) if (!s.tiles.includes(t)) this.drop(t);
     this.tiles = [...s.tiles];
     this.idColor = new Map(s.ids);
@@ -395,13 +448,13 @@ export class MeshStock {
   }
 
   /** 꼭짓점들이 맡은 타일 중 하나라도 건드릴 수 있나 — 아니면 입체를 만들 필요가 없다 */
-  private reaches(v: Float32Array): boolean { return this.tilesHit(boxOf(v)).length > 0; }
+  private reaches(v: Float32Array, zone: number): boolean { return this.tilesHit(boxOf(v), zone).length > 0; }
 
-  private sweep(solid: ToolSolid, p0: number[], p1: number[], a0: number[] | null, a1: number[] | null): MManifold | null {
-    if (!a0 || !a1) { const s = solid.sweepArrays(p0, p1); return this.reaches(s.verts) ? this.fromArrays(s.verts, s.tris) : null; }
+  private sweep(solid: ToolSolid, p0: number[], p1: number[], a0: number[] | null, a1: number[] | null, zone: number): MManifold | null {
+    if (!a0 || !a1) { const s = solid.sweepArrays(p0, p1); return this.reaches(s.verts, zone) ? this.fromArrays(s.verts, s.tris) : null; }
     const cos = Math.max(-1, Math.min(1, a0[0]! * a1[0]! + a0[1]! * a1[1]! + a0[2]! * a1[2]!));
     const angle = Math.acos(cos) * 180 / Math.PI;
-    if (angle < 0.05) { const o = solid.oriented(a0); const s = solid.sweepArrays(p0, p1, o.V, o.N); return this.reaches(s.verts) ? this.fromArrays(s.verts, s.tris) : null; }
+    if (angle < 0.05) { const o = solid.oriented(a0); const s = solid.sweepArrays(p0, p1, o.V, o.N); return this.reaches(s.verts, zone) ? this.fromArrays(s.verts, s.tris) : null; }
     const steps = Math.max(1, Math.ceil(angle / 1.0));
     const parts: MManifold[] = [];
     let prevP = p0, prevA = a0;
@@ -423,73 +476,28 @@ export class MeshStock {
     return u;
   }
 
-  private tilesHit(box: Item['box']): number[] {
+  private tilesHit(box: Item['box'], zone: number): number[] {
     if (box.min[2]! >= this.ztop) return [];
-    const out: number[] = [];
-    for (let idx = 0; idx < this.tb.length; idx++) {
-      const [xa, xb, ya, yb] = this.tb[idx]!;
-      if (box.min[0]! < xb && box.max[0]! > xa && box.min[1]! < yb && box.max[1]! > ya) out.push(idx);
+    const out: number[] = [], tb = this.tb, [ax, ay, az] = box.min, [bx, by, bz] = box.max;
+    for (let i = 0, o = 0; i < this.zoneOf.length; i++, o += 6) {
+      if (ax! < tb[o + 3]! && bx! > tb[o]! && ay! < tb[o + 4]! && by! > tb[o + 1]! && az! < tb[o + 5]! && bz! > tb[o + 2]! && (zone < 0 || this.zoneOf[i] === zone)) out.push(i);
     }
     return out;
   }
 
-  /** 스윕을 겹치는 타일마다 쌓는다. 꽉 찬 타일이 생기면 그 타일들만 뺀다(원본 _queue). */
-  private queue(it: Item): void {
-    const full: number[] = [];
-    for (const idx of this.tilesHit(it.box)) {
-      const lst = this.pending[idx]!;
-      lst.push(it.m);
-      if (lst.length >= MESH_TILE_FLUSH) full.push(idx);
-    }
-    this.queued.add(it.m);
-    if (full.length) this.flush(full);
+  /** 공구가 이 이동에서 구역에 닿을 수 있나 — 넉넉한 상자로 먼저 거른다(원본 _near) */
+  private near(tool: ToolShape, p0: number[], p1: number[], up: boolean, tall: boolean, zone: number): boolean {
+    const b = this.zoneBox[zone + 1]!;
+    const side = tool.radius + (up ? 0 : tool.cutLength) + 1e-3, down = up ? 1e-3 : side;
+    const top = tall ? Infinity : tool.radius + tool.cutLength + 1e-3;
+    return Math.min(p0[0]!, p1[0]!) - side < b[3]! && Math.max(p0[0]!, p1[0]!) + side > b[0]!
+      && Math.min(p0[1]!, p1[1]!) - side < b[4]! && Math.max(p0[1]!, p1[1]!) + side > b[1]!
+      && Math.min(p0[2]!, p1[2]!) - down < b[5]! && Math.max(p0[2]!, p1[2]!) + top > b[2]!;
   }
 
-  /** 쌓인 스윕을 타일에서 뺀다(which 가 없으면 전부) — 원본 _flush */
-  private flush(which?: number[]): void {
-    const list = which ?? this.pending.flatMap((l, i) => (l.length ? [i] : []));
-    for (const idx of list) {
-      const sel = this.pending[idx]!;
-      if (!sel.length) continue;
-      // 원본 v3.0.2: 스윕을 하나씩 뺀다. 한꺼번에 넘기면 겹친 스윕끼리의 합집합을 먼저 만들어 훨씬 느리다(결과 부피는 같다)
-      for (const s of sel) {
-        const old = this.tiles[idx]!;
-        if (old.isEmpty()) break;
-        const res = old.subtract(s);
-        res.status();
-        this.tiles[idx] = res;
-        this.drop(old);
-      }
-      this.pending[idx] = [];
-    }
-    // 어느 타일에도 더는 쌓여 있지 않은 스윕은 놓는다
-    if (this.queued.size) {
-      const still = new Set<MManifold>();
-      for (const l of this.pending) for (const m of l) still.add(m);
-      for (const m of this.queued) if (!still.has(m)) { m.delete(); }
-      this.queued = still;
-    }
-  }
-
-  private discardPending(): void {
-    for (const m of this.queued) m.delete();
-    this.queued.clear();
-    this.pending = this.tiles.map(() => []);
-  }
-
-  private removesMaterial(it: Item): boolean {
-    for (const idx of this.tilesHit(it.box)) {
-      const inter = this.tiles[idx]!.intersect(it.m);
-      const v = inter.volume();
-      inter.delete();
-      if (v > MESH_RAPID_EPS) return true;
-    }
-    return false;
-  }
-
-  /** [from, to) 선분을 깎는다. axes0/axes1 를 주면(경사면/5축 프로그램) 공구 축을 따른다. */
+  /** [from, to) 선분을 깎는다. zone: 이 구역의 타일만(-1이면 전부). axes0/axes1 를 주면(경사면/5축 프로그램) 공구 축을 따른다. */
   cutRange(seg: SimSegments, tools: readonly (ToolShape | null)[], from: number, to: number,
-    axes0: Float64Array | null = null, axes1: Float64Array | null = null): void {
+    axes0: Float64Array | null = null, axes1: Float64Array | null = null, zone = -1): void {
     if (to <= from) return;
     const tall = this.tallTools && !axes0;
     const vertical = (i: number): boolean => !axes0 || !axes1
@@ -500,66 +508,73 @@ export class MeshStock {
     let groups = to - from > 1 ? mergeCollinear(seg.p0, seg.p1, from, to, keys) : [[from, to] as [number, number]];
     const thin = pathTolerance(this.resolution);
     if (thin > 0) groups = thinPath(seg.p0, seg.p1, groups, (i) => (seg.rapid[i] || !valid(i) ? '' : keys[i - from]!), thin, axes0, axes1, Math.max(0, ...tools.map((t) => t?.cutLength ?? 0)));
-    this.flush();
     for (const [s, e] of groups) {
       if (!valid(s)) continue;
       const tool = tools[seg.slot[s]!]!;
       const p0 = [seg.p0[s * 3]!, seg.p0[s * 3 + 1]!, seg.p0[s * 3 + 2]!];
       const p1 = [seg.p1[(e - 1) * 3]!, seg.p1[(e - 1) * 3 + 1]!, seg.p1[(e - 1) * 3 + 2]!];
+      if (!this.near(tool, p0, p1, vertical(s), tall, zone)) continue;
       let raw: MManifold | null;
-      if (vertical(s)) raw = this.sweep(this.solidFor(tool, tall), p0, p1, null, null);
+      if (vertical(s)) raw = this.sweep(this.solidFor(tool, tall), p0, p1, null, null, zone);
       else raw = this.sweep(this.solidFor(tool, false), p0, p1,
-        [axes0![s * 3]!, axes0![s * 3 + 1]!, axes0![s * 3 + 2]!], [axes1![(e - 1) * 3]!, axes1![(e - 1) * 3 + 1]!, axes1![(e - 1) * 3 + 2]!]);
+        [axes0![s * 3]!, axes0![s * 3 + 1]!, axes0![s * 3 + 2]!], [axes1![(e - 1) * 3]!, axes1![(e - 1) * 3 + 1]!, axes1![(e - 1) * 3 + 2]!], zone);
       if (!raw) continue;
       if (raw.isEmpty()) { raw.delete(); continue; }
       const m = raw.asOriginal();
       raw.delete();
       const b = m.boundingBox();
       const box = { min: [b.min[0], b.min[1], b.min[2]], max: [b.max[0], b.max[1], b.max[2]] };
-      if (box.min[2]! >= this.ztop - 1e-9 || box.min[0]! >= this.x1 || box.max[0]! <= this.x0 || box.min[1]! >= this.y1 || box.max[1]! <= this.y0) { m.delete(); continue; }
+      if (box.min[2]! >= this.ztop - 1e-9 || box.min[0]! >= this.x1 || box.max[0]! <= this.x0 || box.min[1]! >= this.y1 || box.max[1]! <= this.y0 || box.max[2]! <= this.zlo) { m.delete(); continue; }
       this.idColor.set(m.originalID(), seg.color[s]!);
-      if (seg.rapid[s]) {
-        this.flush();
-        const it = { m, box };
-        if (this.removesMaterial(it)) {
-          for (let g = s; g < e; g++) this.rapidWarnings.push({ src: seg.src[g]!, seq: seg.seq1[g]! });
-          this.queue(it);
-          this.flush();
-          this.cutCount++;
-        } else m.delete();
-        continue;
+      let removed = 0;
+      for (const idx of this.tilesHit(box, zone)) {
+        const old = this.tiles[idx]!;
+        if (old.isEmpty()) continue;
+        if (seg.rapid[s]) {
+          const inter = old.intersect(m), v = inter.volume();
+          inter.delete();
+          if (v <= MESH_RAPID_EPS) continue;
+          removed += v;
+        }
+        // 원본 v3.0.2: 스윕을 하나씩 뺀다. 한꺼번에 넘기면 겹친 스윕끼리의 합집합을 먼저 만들어 훨씬 느리다(결과 부피는 같다)
+        const res = old.subtract(m);
+        res.status();
+        this.tiles[idx] = res;
+        this.drop(old);
       }
-      this.queue({ m, box });
+      m.delete();
+      if (seg.rapid[s]) {
+        if (removed <= MESH_RAPID_EPS) continue;
+        for (let g = s; g < e; g++) this.rapidWarnings.push({ src: seg.src[g]!, seq: seg.seq1[g]! });
+      }
       this.cutCount++;
     }
-    this.flush();
   }
 
   private seamKeep(V: Float32Array, np: number, a: number, b: number, c: number): boolean {
-    if (this.tileX.length <= 2 && this.tileY.length <= 2) return true;
-    for (const [axis, edges] of [[0, this.tileX], [1, this.tileY]] as [number, number[]][]) {
+    for (const [axis, edges] of [[0, this.tileX], [1, this.tileY], [2, this.tileZ]] as [number, number[]][]) {
       for (let k = 1; k < edges.length - 1; k++) {
         const ed = edges[k]!;
-        if (Math.abs(V[a * np + axis]! - ed) < 1e-6 && Math.abs(V[b * np + axis]! - ed) < 1e-6 && Math.abs(V[c * np + axis]! - ed) < 1e-6) return false;
+        if (Math.abs(V[a * np + axis]! - ed) < 1e-5 && Math.abs(V[b * np + axis]! - ed) < 1e-5 && Math.abs(V[c * np + axis]! - ed) < 1e-5) return false;
       }
     }
     return true;
   }
 
   /** 화면용 메쉬 — 면마다 정점을 따로 둬서 면 색을 섞지 않고, 빛 방향 밝기를 색에 굽는다(원본 display_mesh). */
-  buildMesh(colorOf: (id: number) => readonly [number, number, number]): { positions: Float32Array; colors: Float32Array; indices: Uint32Array; edges: Float32Array } {
+  private tileMesh(t: MManifold, ids: Map<number, number>, colorOf: (id: number) => readonly [number, number, number]): MeshPart {
     const L = MESH_LIGHT, ll = Math.hypot(L[0], L[1], L[2]);
     const lx = L[0] / ll, ly = L[1] / ll, lz = L[2] / ll;
     const pos: number[] = [], col: number[] = [], edges: number[] = [];
     const cosLim = Math.cos(MESH_CREASE_DEG * Math.PI / 180);
-    for (const t of this.tiles) {
+    {
       const mesh = t.getMesh();
       const np = mesh.numProp, V = mesh.vertProperties, T = mesh.triVerts;
       const nt = T.length / 3;
       const cid = new Int32Array(nt).fill(-1);
       const ri = mesh.runIndex, ro = mesh.runOriginalID;
       for (let k = 0; k < ro.length; k++) {
-        const c = this.idColor.get(ro[k]!);
+        const c = ids.get(ro[k]!);
         if (c === undefined) continue;
         for (let f = ri[k]! / 3; f < ri[k + 1]! / 3; f++) cid[f] = c;
       }
@@ -597,9 +612,31 @@ export class MeshStock {
         }
       }
     }
-    const positions = Float32Array.from(pos);
+    return { positions: Float32Array.from(pos), colors: Float32Array.from(col), edges: Float32Array.from(edges) };
+  }
+
+  /** from: 구역마다 이 소재 대신 보일 거친 소재(다 다듬은 구역은 null) */
+  buildMesh(colorOf: (id: number) => readonly [number, number, number], from: (MeshStock | null)[] = []): { positions: Float32Array; colors: Float32Array; indices: Uint32Array; edges: Float32Array } {
+    const parts = this.tiles.map((_, i) => {
+      const s = from[this.zoneOf[i]!] ?? this, t = s.tiles[i]!;
+      let q = s.raw.get(t);
+      if (!q) { q = s.tileMesh(t, s.idColor, colorOf); s.raw.set(t, q); }
+      return q;
+    });
+    for (const s of new Set([this, ...from.filter((x): x is MeshStock => !!x)])) {
+      const live = new Set(s.tiles);
+      for (const t of s.raw.keys()) if (!live.has(t)) s.raw.delete(t);
+    }
+    const size = (f: (q: MeshPart) => number): number => parts.reduce((n, q) => n + f(q), 0);
+    const positions = new Float32Array(size((q) => q.positions.length)), colors = new Float32Array(positions.length);
+    const edges = new Float32Array(Math.min(size((q) => q.edges.length), SIM_EDGE_SEGMENT_LIMIT * 6));
+    let p = 0, e = 0;
+    for (const q of parts) {
+      positions.set(q.positions, p); colors.set(q.colors, p); p += q.positions.length;
+      if (e + q.edges.length <= edges.length) { edges.set(q.edges, e); e += q.edges.length; }
+    }
     const indices = new Uint32Array(positions.length / 3);
     for (let i = 0; i < indices.length; i++) indices[i] = i;
-    return { positions, colors: Float32Array.from(col), indices, edges: Float32Array.from(edges) };
+    return { positions, colors, indices, edges: edges.subarray(0, e).slice() };
   }
 }

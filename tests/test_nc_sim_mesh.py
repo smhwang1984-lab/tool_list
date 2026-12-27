@@ -6,6 +6,7 @@ import math
 import os
 import sys
 import unittest
+from unittest import mock
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.environ['NC_TOOL_LIST_GL_SAFE_MODE'] = '0'
@@ -150,6 +151,36 @@ class MeshEngineTests(unittest.TestCase):
             on_seam |= np.all(np.abs(tri[:, :, 0] - edge) < 1e-5, axis=1)
         self.assertFalse(on_seam.any())
 
+    def test_zones_give_the_same_shape_as_one_pass(self):
+        """v3.3.0: 구역별로 따로 깎아도, 거친 단계를 먼저 거쳐도 마지막 형상과 급속 경고는 한 번에 깎은 것과 같다."""
+        p0 = np.array([[10.0, 10, -4], [90, 10, -4], [90, 50, -7], [50, 30, 5], [50, 30, -12]])
+        p1 = np.array([[90.0, 10, -4], [90, 50, -7], [10, 50, -7], [50, 30, -12], [80, 30, -12]])
+        args = (p0, p1, [self.ball], np.zeros(5, int), np.array([0, 0, 0, 1, 0], bool), np.arange(5))
+        whole = nm.MeshStock(self.bounds, tol=0.05)
+        whole.cut_batch(*args, src_lines=range(5), seqs=range(5))
+        self.assertGreater(len(whole.tile_z), 2)                    # Z로도 나눈다
+        parts = nm.MeshStock(self.bounds, tol=0.05)
+        coarse = parts.coarse_clone()
+        coarse.cut_batch(*args, src_lines=range(5), seqs=range(5))
+        self.assertFalse(parts.any_cut())
+        self.assertLess(abs(coarse.volume() - whole.volume()), 0.02 * whole.volume())
+        zones = parts.zones()
+        self.assertEqual(sorted(int(i) for z in zones for i in z), list(range(len(parts.tiles))))
+        for zone in zones:
+            parts.cut_batch(*args, src_lines=range(5), seqs=range(5), only=zone)
+            coarse.adopt_tiles(parts, zone)
+        self.assertAlmostEqual(parts.volume(), whole.volume(), places=5)
+        self.assertAlmostEqual(coarse.volume(), whole.volume(), places=5)
+        self.assertEqual(whole.rapid_cut_warnings, [(3, 3)])
+        self.assertEqual(set(parts.rapid_cut_warnings), {(3, 3)})
+
+    def test_cancelled_cut_reports_unfinished(self):
+        stock = nm.MeshStock(self.bounds)
+        calls = []
+        done = stock.cut_batch(np.array([[20.0, 30, -5]]), np.array([[80.0, 30, -5]]), [self.flat], [0], [False], [0],
+                               cancel=lambda: calls.append(1) or len(calls) > 1)
+        self.assertFalse(done)
+
     def test_stl_mesh_is_closed(self):
         stock = nm.MeshStock(self.bounds)
         stock.cut_batch(np.array([[20.0, 30, -5]]), np.array([[80.0, 30, -5]]), [self.flat], [0], [False], [0])
@@ -208,6 +239,65 @@ class MeshEngineViewerTests(unittest.TestCase):
         viewer.apply_stock_spec(make_spec(), 0.5, True)
         self.assertTrue(viewer.sim_wait())
         self.assertIsInstance(viewer.sim_stock, nc_sim.ZMapStock)
+
+    def _viewer(self):
+        import nc_viewer_widget as nv
+        from test_nc_sim_viewer import NAMES, PROGRAM, SHAPES, make_spec
+        viewer = nv.NCViewerWidget()
+        viewer.current_machine_type = '3축 MCT (X Y Z)'
+        viewer.set_source_text(PROGRAM, NAMES, SHAPES)
+        self.addCleanup(viewer.deleteLater)
+        return viewer, make_spec()
+
+    def test_long_job_shows_coarse_solid_first(self):
+        viewer, spec = self._viewer()
+        viewer._sim_sync = True
+        viewer.apply_stock_spec(spec, 'mesh:0.05', True)
+        whole, warnings = viewer.sim_stock.volume(), viewer.sim_stock.rapid_cut_warnings
+        viewer._sim_sync = False
+        shown = []
+        on_preview = viewer._sim_on_preview
+        viewer._sim_bridge.preview.disconnect()
+        viewer._sim_bridge.preview.connect(lambda job, stock: (on_preview(job, stock), shown.append(viewer._sim_shown)))
+        with mock.patch.object(nm, 'REFINE_MIN_SEGMENTS', 1), mock.patch.object(viewer, '_SIM_SYNC_SEGMENTS_3D', 0):
+            viewer.apply_stock_spec(spec, 'mesh:0.05', True)
+            self.assertTrue(viewer.sim_wait())
+        self.assertGreaterEqual(len(shown), 2)                      # 거친 것 하나 + 다듬은 구역마다
+        self.assertEqual(shown[0].tol, nm.COARSE_TOL)
+        self.assertIsNone(viewer._sim_shown)
+        self.assertEqual(viewer.sim_stock.tol, 0.05)                # 끝나면 고른 오차
+        self.assertAlmostEqual(viewer.sim_stock.volume(), whole, places=4)
+        self.assertEqual(viewer.sim_stock.rapid_cut_warnings, warnings)
+        self.assertTrue(viewer._sim_snapshots)
+
+    def test_playback_uses_light_shape_and_returns_to_solid(self):
+        viewer, spec = self._viewer()
+        viewer._sim_sync = True
+        viewer.apply_stock_spec(spec, 'mesh:0.1', True)
+        whole = viewer.sim_stock.volume()
+        viewer._sim_sync = False
+        viewer.set_pg_match_mode(True)
+        viewer.set_sim_live_enabled(True)
+        viewer.set_cursor_seq(0)
+        self.assertTrue(viewer.sim_wait())
+        nc_sim.numba_available()                                    # 미리 불러오기를 마친 상태
+        last = viewer.sequence_length() - 1
+        with mock.patch.object(viewer, '_SIM_SYNC_SEGMENTS_3D', 0):
+            for seq in (last // 2, last):
+                viewer.table_anim_speed = 500                       # 재생 틱이 거는 값
+                viewer.set_cursor_seq(seq)
+                viewer.table_anim_speed = None
+                self.assertNotEqual(getattr(viewer.sim_stock, 'engine_name', None), 'mesh')
+                self.assertFalse(viewer.sim_live_busy())            # 재생은 솔리드를 기다리지 않는다
+            self.assertTrue(viewer.sim_wait())
+            with self.assertRaises(ValueError):
+                viewer.export_stock_stl('unused.stl')               # 가벼운 형상은 저장하지 않는다
+            viewer._sim_live_settle()
+            self.assertTrue(viewer.sim_wait())
+        self.assertIsInstance(viewer.sim_stock, nm.MeshStock)
+        self.assertEqual((viewer.sim_stock.tol, viewer.sim_last_seq), (0.1, last))
+        self.assertIsNone(viewer._sim_shown)
+        self.assertAlmostEqual(viewer.sim_stock.volume(), whole, places=4)
 
 
 if __name__ == '__main__':

@@ -57,8 +57,10 @@ export function createFallback2D(host: HTMLElement, message: string): Fallback2D
       }
       g.stroke();
     };
-    g.lineWidth = 1;
+    g.lineWidth = 0.7;               // 급속: 절삭 선(1.4)의 50% 점선
+    g.setLineDash([5, 5]);
     for (const grp of groups) stroke(grp.rapid, cssColor(RAPID_MOVE_COLOR));
+    g.setLineDash([]);
     g.lineWidth = 1.4;
     for (const grp of groups) stroke(grp.cut, grp.color);
   };

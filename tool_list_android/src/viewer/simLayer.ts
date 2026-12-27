@@ -78,7 +78,7 @@ const SETTLE_MS = 400;
 /** 솔리드가 이만큼 못 따라오면 기본 엔진 형상으로 바꿔 보인다 */
 const BEHIND_MS = 500;
 
-const EMPTY: EngineStatus = { hasStock: false, busy: false, cells: 0, nx: 0, ny: 0, nz: 1, resolution: 0, cutSegments: 0, rapidLines: [], gpu: false, gpuFallback: '', mesh: false, meshTris: 0, meshError: '', ack: 0, fresh: false };
+const EMPTY: EngineStatus = { hasStock: false, busy: false, cells: 0, nx: 0, ny: 0, nz: 1, resolution: 0, cutSegments: 0, rapidLines: [], gpu: false, gpuFallback: '', mesh: false, meshTris: 0, meshError: '', ack: 0, rough: 0, fresh: false };
 
 /** 초고정밀(솔리드)을 나눠 계산할 스레드 수. 화면·미리 보기 몫을 남기고 많아야 4개(스레드마다 메모리를 따로 쓴다) */
 function defaultParts(): number {
@@ -101,7 +101,7 @@ export function mergeStatus(list: readonly EngineStatus[]): EngineStatus {
   }
   return {
     ...first, busy: list.some((s) => s.busy), cells: sum((s) => s.cells), meshTris: sum((s) => s.meshTris), mesh: list.every((s) => s.mesh),
-    cutSegments: Math.min(...list.map((s) => s.cutSegments)), ack: Math.min(...list.map((s) => s.ack)),
+    cutSegments: Math.min(...list.map((s) => s.cutSegments)), ack: Math.min(...list.map((s) => s.ack)), rough: Math.min(...list.map((s) => s.rough)),
     fresh: list.every((s) => s.fresh && s.section === first.section), rapidLines: [...lines].sort((a, b) => a - b),
   };
 }
@@ -270,7 +270,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
     if (previewOn) {
       if (m.t === 'mesh') { partMesh[k] = m.mesh; partsChanged = true; }
       // 여러 스레드가 모두 같은 목표·같은 단면까지 끝냈을 때만 합친다
-      if (partsChanged && (partStatus.length === 1 || (remote.ack === sentId && remote.fresh))) {
+      if (partsChanged && (partStatus.length === 1 || roughReady())) {
         const all = partMesh.filter((x): x is MeshData => !!x);
         solidData = all.length === partStatus.length ? mergeMeshes(all) : null;
         partsChanged = false;
@@ -296,11 +296,14 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
   let showingSolid = false;
   let targetAt = 0, behindSince = 0;
   let pickTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 모든 스레드가 지금 목표까지 솔리드를 만들어 보냈다 — 거친 단계여도 먼저 보이고, 다듬은 구역이 올 때마다 바꾼다(원본 v3.3.0) */
+  const roughReady = (): boolean => partMesh.every((x) => !!x)
+    && partStatus.every((s) => s.rough === sentId && (s.ack !== sentId || s.fresh) && s.section === partStatus[0]!.section);
   const pick = (): void => {
     clearTimeout(pickTimer);
     if (!previewOn) return;
     const now = performance.now();
-    const caught = remote.ack === sentId && remote.fresh && !!solidData;
+    const caught = roughReady() && !!solidData;
     if (caught) behindSince = 0; else if (!behindSince) behindSince = now;
     if (caught && now - targetAt >= SETTLE_MS) showingSolid = true;
     else if (!caught && now - behindSince >= BEHIND_MS) showingSolid = false;

@@ -7,9 +7,10 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 import nc_viewer_widget as nv  # noqa: E402
 
+_APP = QApplication.instance() or QApplication([])      # 참조를 잡아 둔다 — 놓치면 바로 사라져 위젯을 만들 때 강제 종료된다
+
 
 def test_pick_button_toggles_pick_mode_and_stays_in_sync():
-    QApplication.instance() or QApplication([])
     viewer = nv.NCViewerWidget()
     overlay = viewer.projection_overlay
     assert overlay.button_labels()[0] == 'ISO'
@@ -23,7 +24,6 @@ def test_pick_button_toggles_pick_mode_and_stays_in_sync():
 
 
 def test_speed_slider_enabled_without_pg_match():
-    QApplication.instance() or QApplication([])
     viewer = nv.NCViewerWidget()
     bar = viewer.playback_bar
     assert bar.speed_button.isEnabled()
@@ -33,7 +33,6 @@ def test_speed_slider_enabled_without_pg_match():
 
 
 def test_projection_buttons_blue_when_active_and_cleared_on_render_keeping_pick():
-    QApplication.instance() or QApplication([])
     viewer = nv.NCViewerWidget()
     overlay = viewer.projection_overlay
     overlay._view_buttons['XY'].click()

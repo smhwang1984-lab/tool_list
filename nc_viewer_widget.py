@@ -159,7 +159,8 @@ RAPID_MOVE_ALPHA = 1.0
 TOOLPATH_LINE_WIDTH_STEPS = tuple(range(10, 101, 10))
 TOOLPATH_LINE_WIDTH_DEFAULT_PCT = 90
 TOOLPATH_LINE_WIDTH_MIN_PX = 1.0
-RAPID_LINE_BASE_WIDTH = 1.5
+RAPID_WIDTH_RATIO = 0.5       # v3.3.0: 급속(G00) 선은 설정된 절삭 경로선 굵기의 50%, 빨간 점선
+RAPID_DASH_PX = 5             # 점 길이 = 간격(화면 픽셀)
 CUT_LINE_BASE_WIDTH = 2.5
 TRACE_CUT_LINE_BASE_WIDTH = 3.5
 
@@ -175,6 +176,39 @@ def clamp_line_width_pct(value):
     except (TypeError, ValueError):
         return TOOLPATH_LINE_WIDTH_DEFAULT_PCT
     return max(TOOLPATH_LINE_WIDTH_STEPS[0], min(TOOLPATH_LINE_WIDTH_STEPS[-1], pct))
+
+
+class DashedLineItem(gl.GLLinePlotItem):
+    """점선으로 그리는 경로선(v3.3.0). 점선을 못 쓰는 그래픽 드라이버에서는 실선으로 그린다."""
+    sp_dashed = True
+
+    def paint(self):
+        stipple = False
+        if self.sp_dashed:
+            try:
+                GL.glLineStipple(max(1, int(round(RAPID_DASH_PX / 8.0 * self.devicePixelRatio()))), 0x0F0F)
+                GL.glEnable(GL.GL_LINE_STIPPLE)
+                stipple = True
+            except Exception:  # noqa: BLE001 - 드라이버마다 오류 종류가 다르다
+                self.sp_dashed = False
+        try:
+            super().paint()
+        finally:
+            if stipple:
+                GL.glDisable(GL.GL_LINE_STIPPLE)
+
+    def devicePixelRatio(self):
+        view = self.view()
+        return float(view.devicePixelRatioF()) if view is not None else 1.0
+
+
+def aligned_dash_segments(pts):
+    """선분(점 두 개씩)마다 늘 같은 쪽 끝점에서 점선이 시작하게 순서를 맞춘다 — 같은 자리를 왕복해도 실선처럼 겹치지 않는다."""
+    pairs = np.array(pts[:len(pts) // 2 * 2], dtype=np.float32).reshape(-1, 2, 3)
+    diff = np.round(pairs[:, 1] - pairs[:, 0], 4)
+    first = np.where(diff[:, 0] != 0, diff[:, 0], np.where(diff[:, 1] != 0, diff[:, 1], diff[:, 2]))
+    pairs[first < 0] = pairs[first < 0][:, ::-1]
+    return pairs.reshape(-1, 3)
 
 
 def toolpath_line_width(base_width, pct):
@@ -2426,6 +2460,7 @@ class _SimBridge(QObject):
     """워커 스레드 -> UI 스레드 신호 중계(큐 연결)."""
     job_done = pyqtSignal(object)
     progress = pyqtSignal(int, int, int)      # 세대, 끝낸 선분 수, 전체 선분 수
+    preview = pyqtSignal(object, object)      # v3.3.0: 작업, 아직 다 다듬지 않은 소재
 
 
 class _SimJob:
@@ -2469,6 +2504,10 @@ class _SimJob:
         try:
             seg = self.seg
             total = self.end_idx - self.start_idx
+            if (seg is not None and self._threaded and total >= nc_sim_mesh.REFINE_MIN_SEGMENTS
+                    and hasattr(self.stock, 'coarse_clone')):
+                self.completed = self._run_staged() and not self._cancelled
+                return
             if seg is not None and total > 0:
                 cuts = [int(p) for p in self.snap_positions
                         if self.start_idx <= p < self.end_idx]
@@ -2491,11 +2530,11 @@ class _SimJob:
 
                     extra = {}
                     if getattr(self.stock, 'is_voxel', False):
-                        extra = {'axes0': seg['axis0'][a:b], 'axes1': seg['axis1'][a:b]}
+                        extra = self._axes(a, b)
                     elif getattr(self.stock, 'wants_axes', False) and 'axis0' in seg:
                         # v2.9.0 초고정밀 엔진: 경사면/5축 프로그램일 때만 공구 축을 넘긴다(3축은 +Z)
                         if bool(np.any(seg['tilt'][a:b])):
-                            extra = {'axes0': seg['axis0'][a:b], 'axes1': seg['axis1'][a:b]}
+                            extra = self._axes(a, b)
                     elif getattr(self.stock, 'is_lathe', False):
                         extra = {'thread_pitch': seg['thread_pitch'][a:b],
                                  'thread_height': seg['thread_height'][a:b]}
@@ -2515,6 +2554,61 @@ class _SimJob:
             self.completed = not self._cancelled
         except Exception as exc:  # noqa: BLE001 - UI 스레드가 상태 줄에 보여준다
             self.error = '%s: %s' % (type(exc).__name__, exc)
+
+    def _axes(self, a, b):
+        return {'axes0': self.seg['axis0'][a:b], 'axes1': self.seg['axis1'][a:b]}
+
+    def _run_staged(self):
+        """v3.3.0 솔리드 긴 계산: 공구 R을 거칠게 나눈 형상을 먼저 만들어 보이고, 구역별로 고른 오차까지 바로잡는다.
+        마지막 형상은 한 번에 깎은 것과 같다."""
+        seg, fine = self.seg, self.stock
+        cuts = sorted({int(p) for p in self.snap_positions if self.start_idx <= p < self.end_idx})
+        bounds = sorted({self.start_idx, self.end_idx, *cuts})
+        parts = [(a, b, self._axes(a, b) if bool(np.any(seg['tilt'][a:b])) else {}) for a, b in zip(bounds[:-1], bounds[1:])]
+        zones = fine.zones()
+        total = (self.end_idx - self.start_idx) * (len(zones) + 1)
+        done = 0
+
+        def cut(stock, only=None, before=None):
+            nonlocal done
+            for a, b, extra in parts:
+                if before is not None:
+                    before(a)
+                ok = stock.cut_batch(
+                    seg['p0'][a:b], seg['p1'][a:b], self.tools, seg['slot'][a:b], seg['rapid'][a:b], seg['color'][a:b],
+                    src_lines=seg['src'][a:b], seqs=seg['seq1'][a:b], cancel=lambda: self._cancelled,
+                    progress=lambda n, _t, base=done: self.bridge.progress.emit(self.generation, base + n, total),
+                    only=only, **extra)
+                if not ok:
+                    return False
+                done += b - a
+            return True
+
+        shown = fine.coarse_clone()
+        if not cut(shown):
+            return False
+        self.bridge.preview.emit(self, shown.clone())
+        old_warnings, snaps = list(fine.rapid_cut_warnings), {}
+        for number, zone in enumerate(zones):
+            def keep(a, zone=zone):
+                if a in cuts:
+                    seq0 = int(seg['seq0'][a])
+                    if seq0 not in self.have_snapshots:
+                        tiles, ids = snaps.setdefault(seq0, ([None] * len(fine.tiles), {}))
+                        for idx in zone:
+                            tiles[int(idx)] = fine.tiles[int(idx)]
+                        ids.update(fine.id_color)
+            if not cut(fine, zone, keep):
+                return False
+            if number < len(zones) - 1:
+                shown.adopt_tiles(fine, zone)
+                self.bridge.preview.emit(self, shown.clone())
+        fresh = sorted(set(fine.rapid_cut_warnings[len(old_warnings):]), key=lambda w: -1 if w[1] is None else w[1])
+        fine.rapid_cut_warnings = old_warnings + fresh
+        for seq0, (tiles, ids) in snaps.items():
+            count = len(old_warnings) + sum(1 for w in fresh if w[1] is not None and w[1] <= seq0)
+            self.snapshots[seq0] = ((tiles, ids, 1), count)
+        return True
 
 
 # ------------------------------------------------------------------------ v2.7.1
@@ -4686,6 +4780,13 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
     SIM_LIVE_SETTLE_MS = 600
     SIM_LIVE_MESH_COST_FACTOR = 2.0
     _SIM_SYNC_SEGMENTS_3D = 8
+    # v3.3.0: 솔리드 소재는 재생이 계산을 기다리지 않게, 재생 중에는 가벼운 기본 엔진 형상을 깎아 보이고
+    # 멈추면 솔리드로 채운다. 솔리드가 한 틱에 이 시간(초) 안에 끝나는 느린 배속이면 솔리드 그대로 쓴다.
+    SIM_LIVE_SOLID_BUDGET = 0.015
+    SIM_LIVE_LIGHT_VOXELS = 1_500_000
+    SIM_LIVE_LIGHT_LAG_SEC = 2.0          # 가벼운 형상이 재생보다 이만큼 넘게 뒤처지면 재생이 기다린다
+    SIM_KEEP_JOB_SEGMENTS = 200           # 앞으로 이만큼만 더 가면 하던 계산을 버리지 않고 끝낸 뒤 이어 간다
+    INDEX_TURN_SECONDS_X1 = 100.0         # 재생 배속 N에서 인덱스 회전 한 번의 상한 = 이 값 / N 초(500배속 0.2초)
     # 색상 모드 이름 -> nc_sim.display_mesh(mode=...)
     SIM_COLOR_MODES = (('tool', '공정 색'), ('depth', '깎인 깊이'), ('solid', '단색'))
 
@@ -4708,6 +4809,11 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self.sim_zoom_region = None
         self._sim_res_request = None
         self.sim_seg = None                   # 절삭 선분 배열 묶음(_rebuild_sim_nodes)
+        self._sim_solid = None                # 재생 중 잠시 둔 솔리드 (소재, seq, 스냅샷) — None이면 sim_stock이 결과
+        self._sim_light_saved = None          # 다음 재생에서 이어 쓸 가벼운 소재
+        self._sim_shown = None                # 솔리드를 다 채우기 전에 대신 보이는 소재
+        self._sim_solid_cost = 0.0
+        self._sim_play_speed = 1.0
         self.sim_engine = 'zmap'              # 'zmap'(공구 축 +Z만) / '3d'(경사면·5축 포함)
         self._sim_seq_keys = np.zeros(0, dtype=np.int64)
         self._sim_tool_shapes = {}
@@ -4747,6 +4853,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self._sim_bridge = _SimBridge()
         self._sim_bridge.job_done.connect(self._sim_on_job_done)
         self._sim_bridge.progress.connect(self._sim_on_progress)
+        self._sim_bridge.preview.connect(self._sim_on_preview)
         self.sim_progress_label = None
         # v2.3.3: PG 매칭 [실시간 형상]
         self.sim_live_enabled = False
@@ -4775,7 +4882,11 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
 
     def sim_live_busy(self):
         """실시간 형상 계산이 백그라운드에서 아직 돌고 있으면 True — 재생은 기다린다."""
-        return self.sim_live_active() and self._sim_job is not None
+        if not self.sim_live_active() or self._sim_job is None:
+            return False
+        if self._sim_solid is None:
+            return not self._sim_can_go_light()
+        return self._sim_target_seq - self.sim_last_seq > max(50.0, self._sim_play_speed * self.SIM_LIVE_LIGHT_LAG_SEC)
 
     def sim_live_heavy(self):
         stock = self.sim_stock
@@ -4793,11 +4904,17 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         return max(base, self.SIM_LIVE_MESH_COST_FACTOR * 1000.0 * self._sim_mesh_last_cost)
 
     def _sim_stock_is_voxel(self):
-        stock = self.sim_stock
+        stock = self._sim_shown or self.sim_stock
         return bool(getattr(stock, 'is_voxel', False) or getattr(stock, 'is_turnmill', False))
 
     def _sim_live_settle(self):
         """실시간 형상: 움직임이 멈췄다 — 거칠게 그려 둔 복셀 메쉬를 원래 품질로 다시 그린다."""
+        if self._sim_solid is not None:
+            if self._sim_job is not None or self.table_anim_active():
+                self._sim_live_settle_timer.start()      # 따라오는 중이거나 테이블이 도는 중 — 아직 멈춘 것이 아니다
+            else:
+                self._sim_use_solid()
+            return
         if not self._sim_mesh_coarse_shown:
             return
         if self._sim_job is not None:
@@ -5035,6 +5152,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             self.sim_zoom_region = None
             self.sim_resolution = mesh_tol
             self.sim_stock = nc_sim_mesh.MeshStock(bounds, tall_tools=(self.sim_engine != '3d'), tol=mesh_tol)
+            nc_sim.preload_numba()              # 재생 중 가벼운 형상이 쓴다
         elif self.sim_engine == '3d':
             # 경사면/5축 이동이 있는 프로그램 — 3D 복셀 소재. numba가 없으면(배포 exe)
             # 계산이 수십 배 느리므로 자동 해상도를 거칠게 잡는다.
@@ -5204,18 +5322,110 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         선분 청크 사이에서 취소한다(v1.9.2)."""
         if not self.sim_enabled or self.sim_stock is None:
             return
+        if self._sim_solid is not None and not self.sim_live_active():
+            self._sim_use_solid(pump=False)
         self._sim_target_seq = seq
         self._sim_pump()
 
-    def _sim_pump(self):
+    # -- 재생 중 가벼운 형상(v3.3.0) --------------------------------------------
+    def _sim_can_go_light(self):
+        return (getattr(self.sim_stock, 'engine_name', None) == 'mesh' and self.sim_stock_spec is not None
+                and not self._sim_sync and nc_sim.numba_loaded())   # 불러오는 동안은 재생이 기다린다
+
+    def _sim_make_light(self):
+        """재생 중에 깎아 보일 기본 엔진 소재(솔리드보다 거칠지만 재생을 따라간다)."""
+        bounds, safe = self.sim_stock_spec.bounds(), self._sim_light()
+        if getattr(self.sim_stock, 'is_lathe', False):
+            res = nc_lathe_sim.auto_resolution(bounds, safe_mode=safe)
+            if self.sim_engine != 'lathe3d':
+                return nc_lathe_sim.LatheStock(bounds, res)
+            return nc_lathe_sim.TurnMillStock(bounds, res, nc_lathe_sim.turnmill_voxel_resolution(
+                bounds, safe_mode=True, numba_ok=nc_sim.numba_available()))
+        if self.sim_engine == '3d':
+            return nc_sim3d.VoxelStock(bounds, nc_sim3d.auto_resolution_3d(bounds, self.SIM_LIVE_LIGHT_VOXELS))
+        return nc_sim.ZMapStock(bounds, nc_sim.auto_resolution(bounds, target_cells=300_000, safe_mode=safe))
+
+    def _sim_detach_job(self):
         if self._sim_job is not None:
-            if self._sim_job.to_seq != self._sim_target_seq:
-                self._sim_job.cancel()      # 끝나면 _sim_on_job_done이 다시 pump
+            self._sim_job.cancel()
+            self._sim_job = None            # 늦게 끝나도 _sim_on_job_done이 버린다
+
+    def _sim_use_light(self):
+        """솔리드 소재를 잠시 두고 가벼운 소재로 바꾼다. 화면은 가벼운 형상이 따라올 때까지 그대로 둔다."""
+        light = self._sim_light_saved or (self._sim_make_light(), -1, {})
+        self._sim_detach_job()
+        self._sim_shown = self._sim_shown or self.sim_stock
+        self._sim_solid = (self.sim_stock, self.sim_last_seq, self._sim_snapshots)
+        self.sim_stock, self.sim_last_seq, self._sim_snapshots = light
+        self._sim_light_saved = None
+
+    def _sim_use_solid(self, pump=True):
+        """재생이 멈췄다 — 솔리드로 돌아와 지금 위치까지 채운다. 끝날 때까지 가벼운 형상을 보인다."""
+        if self._sim_solid is None:
+            return
+        self._sim_detach_job()
+        self._sim_shown = self.sim_stock
+        self._sim_light_saved = (self.sim_stock, self.sim_last_seq, self._sim_snapshots)
+        self.sim_stock, self.sim_last_seq, self._sim_snapshots = self._sim_solid
+        self._sim_solid = None
+        if not pump:
+            return
+        seq = self._sim_desired_seq()
+        if seq == self.sim_last_seq:
+            self._sim_shown = None
+            self._sim_request_mesh_refresh(force=True)
+        elif seq is not None:
+            self._sim_advance_to_seq(seq)
+
+    def _sim_clear_shown(self):
+        if self._sim_shown is not None:
+            self._sim_shown = None
+            self._sim_request_mesh_refresh()
+
+    def _sim_drop_light(self):
+        self._sim_use_solid(pump=False)
+        self._sim_light_saved = None
+        self._sim_shown = None
+
+    def _sim_solid_stock(self):
+        """결과(급속 경고·STL)를 읽을 소재 — 재생 중에는 잠시 둔 솔리드."""
+        return self._sim_solid[0] if self._sim_solid is not None else self.sim_stock
+
+    def _sim_on_preview(self, job, stock):
+        if job is not self._sim_job or job.generation != self._sim_generation:
+            return
+        self._sim_shown = stock
+        self._sim_request_mesh_refresh()
+
+    def _sim_segments_between(self, seq0, seq1):
+        if self.sim_seg is None:
+            return 0
+        a, b = np.searchsorted(self._sim_seq_keys, (seq0, seq1), side='right')
+        return int(b - a)
+
+    def _sim_pump(self):
+        if self.table_anim_speed is not None:
+            self._sim_play_speed = float(self.table_anim_speed)
+            if self._sim_solid is None and self.sim_live_active() and self._sim_can_go_light():
+                gap = self._sim_segments_between(self.sim_last_seq, self._sim_target_seq)
+                if (self._sim_job is not None or self._sim_target_seq < self.sim_last_seq
+                        or gap > self._SIM_SYNC_SEGMENTS_3D or gap and self._sim_solid_cost > self.SIM_LIVE_SOLID_BUDGET):
+                    self._sim_use_light()
+        if self._sim_job is not None:
+            job = self._sim_job
+            if job.to_seq != self._sim_target_seq:
+                ahead = self._sim_target_seq is not None and self._sim_target_seq > job.to_seq
+                if ahead and self.sim_live_active() and (
+                        self._sim_solid is not None
+                        or self._sim_segments_between(job.to_seq, self._sim_target_seq) <= self.SIM_KEEP_JOB_SEGMENTS):
+                    return                  # 이어지는 요청 — 하던 계산을 끝내고 이어서 깎는다
+                job.cancel()                # 끝나면 _sim_on_job_done이 다시 pump
             return
         seq = self._sim_target_seq
         if seq is None or self.sim_stock is None or not self.sim_enabled:
             return
         if seq == self.sim_last_seq:
+            self._sim_clear_shown()
             self._sim_set_progress(self.sim_diagnosis(), warn=True)
             return
         seg = self.sim_seg
@@ -5246,6 +5456,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             # v2.3.3: 실시간 형상 재생 — 새로 깎을 선분이 없는 줄(G0·M코드 등)은 계산도
             # 메쉬 갱신도 없이 위치만 옮긴다.
             self.sim_last_seq = seq
+            self._sim_clear_shown()
             return
         job = _SimJob(self._sim_generation, base, seg, self._sim_tools, start_idx, end_idx,
                       self._sim_snap_positions, set(self._sim_snapshots), seq, self._sim_bridge)
@@ -5253,7 +5464,11 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         sync_limit = self._SIM_SYNC_SEGMENTS_3D if heavy else self._SIM_SYNC_SEGMENTS
         if self._sim_sync or (end_idx - start_idx) <= sync_limit:
             # 턴밀 소재의 복셀 절삭은 선분이 적어도 무겁다(페이스커터 한 번에 수백만 복셀) — numba를 쓴다
-            job.run(use_numba=None if getattr(base, 'is_turnmill', False) else False)
+            started = time.monotonic()
+            light = self._sim_solid is not None
+            job.run(use_numba=None if light or getattr(base, 'is_turnmill', False) else False)
+            if not light:
+                self._sim_solid_cost = time.monotonic() - started
             self._sim_adopt(job)
             self._sim_request_mesh_refresh()
             self._sim_pump()                 # 실행 중 목표가 바뀌었을 수 있다
@@ -5269,6 +5484,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             return False
         self.sim_stock = job.stock
         self.sim_last_seq = job.to_seq
+        self._sim_shown = None
         for key, value in job.snapshots.items():
             self._sim_snapshots[key] = value
         self._sim_trim_snapshots()
@@ -5296,6 +5512,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self._sim_generation += 1
         if self._sim_job is not None:
             self._sim_job.cancel()
+        self._sim_drop_light()
 
     def _sim_on_job_done(self, job):
         """워커가 끝났을 때(UI 스레드, 큐 연결) 호출된다."""
@@ -5312,7 +5529,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
     def _sim_on_progress(self, generation, done, total):
         if generation != self._sim_generation or self._sim_job is None:
             return
-        if self.sim_live_active():
+        if self._sim_solid is not None or self.sim_live_active() and total < nc_sim_mesh.REFINE_MIN_SEGMENTS:
             return                           # 재생 중에는 진행률 표시가 깜빡이기만 한다
         percent = int(100 * done / max(total, 1))
         self._sim_set_progress('형상 계산 중… %d%%' % percent)
@@ -5596,6 +5813,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         if use_mesh:
             # v3.0.0 초고정밀 엔진 — 선삭은 단면 다각형, 턴밀은 솔리드에서 뺀다
             self.sim_stock = nc_lathe_mesh.LatheMeshStock(bounds, turnmill=self.sim_engine == 'lathe3d', tol=mesh_tol)
+            nc_sim.preload_numba()
         elif self.sim_engine == 'lathe3d':
             voxel_res = nc_lathe_sim.turnmill_voxel_resolution(
                 bounds, safe_mode=safe, numba_ok=nc_sim.numba_available())
@@ -5764,14 +5982,16 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         return self._sim_job is None
 
     def rapid_cut_warning_count(self):
-        return len(self.sim_stock.rapid_cut_warnings) if self.sim_stock is not None else 0
+        stock = self._sim_solid_stock()
+        return len(stock.rapid_cut_warnings) if stock is not None else 0
 
     def rapid_cut_warning_lines(self):
         """급속(G00) 이동이 소재를 깎은 곳의 원본 줄 인덱스(0부터) 목록 —
         중복 없이 오름차순."""
-        if self.sim_stock is None:
+        stock = self._sim_solid_stock()
+        if stock is None:
             return []
-        lines = {line for line, _seq in self.sim_stock.rapid_cut_warnings
+        lines = {line for line, _seq in stock.rapid_cut_warnings
                  if line is not None and line >= 0}
         return sorted(lines)
 
@@ -5867,16 +6087,17 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             self.sim_surface_item = None
         started = time.monotonic()
         extra = {}
+        stock = self._sim_shown or self.sim_stock           # v3.3.0: 다 채우기 전이면 거친 형상
         coarse = bool(live and self.sim_live_active() and self._sim_stock_is_voxel())
         if coarse:
             extra['quads_max'] = self.SIM_LIVE_VOXEL_QUADS_MAX
-        if getattr(self.sim_stock, 'is_lathe', False):
-            verts, faces, colors, edge_verts = self.sim_stock.display_mesh(
+        if getattr(stock, 'is_lathe', False):
+            verts, faces, colors, edge_verts = stock.display_mesh(
                 self._sim_display_grid_max(), color_map=self._sim_color_map(),
                 mode=self.sim_color_mode, section=self.sim_section_mode, **extra
             )
         else:
-            verts, faces, colors, edge_verts = self.sim_stock.display_mesh(
+            verts, faces, colors, edge_verts = stock.display_mesh(
                 self._sim_display_grid_max(), color_map=self._sim_color_map(),
                 mode=self.sim_color_mode, **extra
             )
@@ -5979,7 +6200,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             raise ValueError('선반 소재는 해상도를 초고정밀(솔리드)로 [적용]해야 STL로 내보낼 수 있습니다.')
         if self.sim_stock is None:
             raise ValueError('먼저 소재를 설정해야 합니다.')
-        if self._sim_job is not None:
+        if self._sim_job is not None or self._sim_solid is not None:
             raise ValueError('형상 계산이 진행 중입니다. 끝난 뒤 다시 시도하세요.')
         verts, faces, _colors = self.sim_stock.to_mesh()
         nc_sim.write_stl_binary(path, verts, faces)
@@ -8109,15 +8330,17 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             return
         pts = np.array(pts_list, dtype=np.float32)
         if motion_type == "G00":
+            pts = aligned_dash_segments(pts)
             color = RAPID_MOVE_COLOR + [RAPID_MOVE_ALPHA]
-            base_width = RAPID_LINE_BASE_WIDTH
+            ratio, make_line = RAPID_WIDTH_RATIO, DashedLineItem
         else:
             color = [base_color[0], base_color[1], base_color[2], 1.0]
-            base_width = CUT_LINE_BASE_WIDTH
-        width = toolpath_line_width(base_width, self.toolpath_line_width_pct)
-        line_item = gl.GLLinePlotItem(pos=pts, color=color, width=width, antialias=True, mode="lines")
+            ratio, make_line = 1.0, gl.GLLinePlotItem
+        base_width = CUT_LINE_BASE_WIDTH
+        width = toolpath_line_width(base_width, self.toolpath_line_width_pct) * ratio
+        line_item = make_line(pos=pts, color=color, width=width, antialias=True, mode="lines")
         # v2.2.8: 선 굵기 설정을 바꿀 때 다시 계산하려고 기준 굵기를 붙여 둔다.
-        line_item.sp_base_width = base_width
+        line_item.sp_base_width, line_item.sp_width_ratio = base_width, ratio
         self.gl_view.addItem(line_item)
         self.plot_items[tool].append(line_item)
 
@@ -8230,22 +8453,25 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             visible = self.toolpath_lines_visible()
         pts = np.array(pts_list, dtype=np.float32)
         if motion_type == "G00":
+            pts = aligned_dash_segments(pts)
             color = RAPID_MOVE_COLOR + [RAPID_MOVE_ALPHA]
-            base_width = RAPID_LINE_BASE_WIDTH
+            ratio = RAPID_WIDTH_RATIO
         else:
             color = [base_color[0], base_color[1], base_color[2], 1.0]
-            base_width = TRACE_CUT_LINE_BASE_WIDTH
-        width = toolpath_line_width(base_width, self.toolpath_line_width_pct)
+            ratio = 1.0
+        base_width = TRACE_CUT_LINE_BASE_WIDTH
+        width = toolpath_line_width(base_width, self.toolpath_line_width_pct) * ratio
         if index < len(self.dynamic_trace_items):
             item = self.dynamic_trace_items[index]
             item.setData(pos=pts, color=color, width=width)
             item.setVisible(visible)
         else:
-            item = gl.GLLinePlotItem(pos=pts, color=color, width=width, antialias=True, mode="lines")
+            item = DashedLineItem(pos=pts, color=color, width=width, antialias=True, mode="lines")
             item.setVisible(visible)
             self.gl_view.addItem(item)
             self.dynamic_trace_items.append(item)
-        item.sp_base_width = base_width
+        item.sp_dashed = motion_type == "G00"      # 궤적 항목은 급속·절삭이 번갈아 다시 쓴다
+        item.sp_base_width, item.sp_width_ratio = base_width, ratio
         return True
 
     def set_toolpath_line_width_pct(self, pct):
@@ -8261,7 +8487,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         for item in items:
             base_width = getattr(item, "sp_base_width", None)
             if base_width is not None:
-                item.setData(width=toolpath_line_width(base_width, pct))
+                item.setData(width=toolpath_line_width(base_width, pct) * getattr(item, "sp_width_ratio", 1.0))
         return pct
 
     def _load_toolpath_line_width_pct(self):
@@ -8389,7 +8615,9 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             return
         self._table_anim_start = start
         self._table_anim_delta = tuple(delta)
-        self._table_anim_duration = biggest / float(max(1, self.rotary_speed))
+        # v3.3.0: 높은 배속에서는 인덱스 회전이 재생 시간을 다 차지하지 않게 한 번의 시간에 상한을 둔다
+        self._table_anim_duration = min(biggest / float(max(1, self.rotary_speed)),
+                                        self.INDEX_TURN_SECONDS_X1 / max(1.0, float(speed)))
         self._table_anim_elapsed = 0.0
         self._table_anim_clock = time.monotonic()
         if not self._table_anim_timer.isActive():
@@ -8689,7 +8917,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             # v2.3.3: [실시간 형상] — 커서(재생) 위치까지 깎는다. 앞으로는 새 선분만
             # 이어 깎고, 메쉬는 SIM_LIVE_MESH_INTERVAL_MS 간격으로만 다시 그린다.
             self._sim_advance_to_seq(seq)
-            if self._sim_mesh_coarse_shown:
+            if self._sim_mesh_coarse_shown or self._sim_solid is not None:
                 self._sim_live_settle_timer.start()     # 아직 움직이는 중 — 고품질 갱신은 미룬다
 
         modal_values = self.seq_to_modal_state.get(seq)

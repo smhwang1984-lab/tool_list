@@ -184,13 +184,17 @@ def test_first_rotation_starts_from_origin_at_same_speed(viewer):
     viewer.set_pg_match_mode(True)
     idx = viewer.line_to_seq[2]                      # 처음 나타나는 회전(원점 A0 C0에서 출발)
     assert viewer.table_rotation_changes_at(idx) is True      # 재생은 여기서 한 번 멈춘다
-    viewer.table_anim_speed = 100
+    viewer.table_anim_speed = 10
     viewer.set_cursor_seq(viewer.line_to_seq[1])     # 회전이 아직 없는 줄
     viewer.set_cursor_seq(idx)
     assert viewer.table_anim_active()                # 바로 튀지 않고 같은 속도로 돈다
     assert viewer._table_anim_start[1:] == (0.0, 0.0, 0.0)
     biggest = max(abs(d) for d in viewer._table_anim_delta)
     assert abs(viewer._table_anim_duration - biggest / viewer.rotary_speed) < 1e-6
+    viewer.table_anim_speed = 500                    # v3.3.0: 빠른 배속에서는 한 번에 100/배속 초를 넘기지 않는다
+    viewer.set_cursor_seq(viewer.line_to_seq[1])
+    viewer.set_cursor_seq(idx)
+    assert abs(viewer._table_anim_duration - 0.2) < 1e-6
     viewer.table_anim_finish()
 
 
