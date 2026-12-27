@@ -419,9 +419,41 @@ M30
         w.gpu_engine_available = lambda safe_mode=False: bool(value) and not safe_mode
         self.addCleanup(setattr, w, 'gpu_engine_available', original)
 
+    def _show_all_engines(self):
+        import nc_viewer_widget as w
+        original = w.SIM_RES_SHOW_ALL
+        w.SIM_RES_SHOW_ALL = True
+        self.addCleanup(setattr, w, 'SIM_RES_SHOW_ALL', original)
+
+    def test_dialog_shows_only_the_five_solid_tolerances(self):
+        """v3.2.0: 소재 창에는 솔리드 오차만 보인다. 숨긴 엔진으로 저장된 값도 솔리드 오차로 열린다."""
+        import nc_sim_mesh
+        import nc_viewer_widget as w
+        if not nc_sim_mesh.mesh_engine_available():
+            self.skipTest('manifold3d가 없습니다')
+        for saved, expected in (('자동', 'mesh:0.1'), ('0.05', 'mesh:0.05'), ('0.2', 'mesh:0.2'), ('1.0', 'mesh:0.1'),
+                                ('gpu:max', 'mesh:0.1'), ('mesh:ultra', 'mesh:ultra'), ('mesh:0.01', 'mesh:0.01')):
+            _viewer, dialog, settings = self._dialog_with_saved_mode('tool', migrated=True)
+            settings.setValue('stock/resolution', saved)
+            dialog._load_settings()
+            combo = dialog.resolution_combo
+            self.assertEqual([combo.itemText(i) for i in range(combo.count())], ['0.2 mm', '0.1 mm', '0.05 mm', '0.01 mm', '0.005 mm'])
+            self.assertEqual(dialog._resolution_value(), expected, saved)
+            self.assertTrue(dialog.quality_combo.isHidden())
+            dialog.refresh_status()
+            self.assertTrue(dialog.zoom_button.isHidden())
+        # 솔리드를 못 쓰는 PC는 기본 엔진 '자동' 하나
+        original = w.mesh_engine_available
+        w.mesh_engine_available = lambda: False
+        self.addCleanup(setattr, w, 'mesh_engine_available', original)
+        _viewer, dialog, _settings = self._dialog_with_saved_mode('tool', migrated=True)
+        self.assertEqual([dialog.resolution_combo.itemData(i) for i in range(dialog.resolution_combo.count())], ['자동'])
+        self.assertIsNone(dialog._resolution_value())
+
     def test_dialog_resolution_combo_has_two_groups_and_gpu_items_are_disabled(self):
         import nc_viewer_widget as w
         self._with_gpu_available(False)
+        self._show_all_engines()
         dialog = self._isolated_dialog(self.make_viewer())
         combo = dialog.resolution_combo
         model = combo.model()
@@ -571,6 +603,7 @@ M30
     def test_dialog_gpu_group_is_enabled_when_the_engine_is_available(self):
         import nc_viewer_widget as w
         self._with_gpu_available(True)
+        self._show_all_engines()
         dialog = self._isolated_dialog(self.make_viewer())
         combo = dialog.resolution_combo
         model = combo.model()
@@ -585,6 +618,7 @@ M30
 
     def test_saved_resolution_is_restored_and_unknown_engine_falls_back_to_auto(self):
         self._with_gpu_available(False)
+        self._show_all_engines()
         for saved, expected in (('0.1', '0.1'), ('gpu:4096', '자동'), ('못 알아보는 값', '자동')):
             viewer, dialog, settings = self._dialog_with_saved_mode('tool', migrated=True)
             settings.setValue('stock/resolution', saved)

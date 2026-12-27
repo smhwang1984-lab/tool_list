@@ -415,7 +415,7 @@ M30
         self.assertTrue(viewer.sim_wait())
         self.assertTrue(viewer.sim_stock.is_lathe)
         self.assertTrue(viewer.sim_stock.any_cut())
-        self.assertAlmostEqual(viewer.sim_resolution, 0.1)
+        self.assertAlmostEqual(viewer.sim_resolution, 0.1)                       # 예전 저장값 '0.1' → 솔리드 오차 0.1
         # [툴패스 범위에 맞추기]는 버튼을 눌렀을 때만 바꾼다
         self.assertEqual(dialog.dim_spins['diameter'].value(), 50.0)
         dialog._fit_to_toolpath()
@@ -441,9 +441,10 @@ M30
     def test_dialog_offers_and_restores_the_solid_engine(self):
         self.require_mesh()
         viewer = self.load()
+        viewer.clear_stock()                # 앞 시험의 솔리드 소재가 남아 있으면 STL 버튼이 켜져 있다
         dialog = self.isolated_dialog(viewer)
         self.assertEqual([dialog.resolution_combo.itemData(i) for i in range(dialog.resolution_combo.count())],
-                         [None, '자동', '0.02', '0.05', '0.1', '0.2', None, self.MESH, 'mesh:0.01', 'mesh:0.1'])
+                         ['mesh:0.2', 'mesh:0.1', 'mesh:0.05', 'mesh:0.01', self.MESH])
         self.assertFalse(dialog.export_button.isEnabled())
         for key, value in (('diameter', 50.0), ('length', 40.0), ('front_z', 0.0)):
             dialog.dim_spins[key].setValue(value)
@@ -462,7 +463,49 @@ M30
         self.addCleanup(reopened.deleteLater)
         self.assertEqual(reopened._resolution_key(), self.MESH)
         dialog._set_resolution_key('0.05')
-        self.assertTrue(dialog.quality_combo.isEnabled())
+        self.assertEqual(dialog._resolution_key(), 'mesh:0.05')
+
+    def test_stock_turns_with_the_c_axis_during_playback(self):
+        """v3.2.0: 턴밀 재생에서 공구는 제자리, 경로와 가공 형상이 C축만큼 함께 돈다."""
+        viewer = self.viewer
+        viewer.process_nc_lines(['N1', 'T0101', 'M35', 'G0X60.Z5.C0.', 'C90.', 'M8', 'C270.', 'G1X40.F100', 'G1C300.F100', 'G0X60.', 'M1'])
+        class Item:
+            def __init__(self): self.angle = 0.0
+            def resetTransform(self): self.matrix = np.eye(3)
+            def setTransform(self, m): self.matrix = np.array([[m.row(r).x(), m.row(r).y(), m.row(r).z()] for r in range(3)])
+            def rotate(self, deg, x, y, z): self.matrix = NCViewerWidget._axis_rotation(0, deg)
+        stock, trace = Item(), Item()
+        old = viewer.sim_mesh_item, viewer.dynamic_trace_items, viewer.pg_match_mode
+        try:
+            viewer.sim_mesh_item, viewer.dynamic_trace_items, viewer.pg_match_mode = stock, [trace], True
+            tool = []
+            for line, angle in ((3, 0), (4, 90), (5, 90), (6, 270), (7, 270), (8, 300), (9, 300)):
+                seq = viewer.line_to_seq[line]
+                viewer._table_sync(seq)
+                viewer._apply_table_rotation(seq)
+                expect = NCViewerWidget._axis_rotation(0, angle)
+                self.assertTrue(np.allclose(stock.matrix, expect, atol=1e-6), line)
+                self.assertTrue(np.allclose(trace.matrix, expect, atol=1e-6), line)
+                pt = viewer.seq_to_coord_map.get(seq)
+                if pt is not None:
+                    tool.append(np.asarray(viewer._tool_world_point(seq, pt))[1])
+            self.assertTrue(np.allclose(tool, 0.0, atol=1e-6))            # 공구는 +X 센터에 고정
+            # 재생 중 G0 인덱스는 회전축 속도로, 마지막 각도에서 이어서 돈다. 절삭은 재생을 그대로 따른다.
+            self.assertTrue(viewer.table_rotation_changes_at(viewer.line_to_seq[6]))
+            self.assertFalse(viewer.table_rotation_changes_at(viewer.line_to_seq[8]))
+            viewer._table_sync(viewer.line_to_seq[5])
+            viewer.table_anim_speed = 100
+            viewer._table_sync(viewer.line_to_seq[6])
+            self.assertTrue(viewer.table_anim_active())
+            self.assertEqual(viewer._table_anim_start[3], 90.0)
+            viewer._table_anim_stop()
+            viewer.pg_match_mode = False
+            viewer._table_sync(viewer.line_to_seq[8])
+            viewer._apply_table_rotation(viewer.line_to_seq[8])
+            self.assertTrue(np.allclose(stock.matrix, np.eye(3)))         # 전체 경로를 볼 때는 돌리지 않는다
+        finally:
+            viewer.table_anim_speed = None
+            viewer.sim_mesh_item, viewer.dynamic_trace_items, viewer.pg_match_mode = old
 
     def test_section_button_cycles_saves_and_follows_the_dialog(self):
         viewer = self.viewer
@@ -488,7 +531,7 @@ M30
         with mock.patch('nc_viewer_widget.mesh_engine_available', return_value=False):
             dialog = self.isolated_dialog(viewer)
             combo = dialog.resolution_combo
-            self.assertFalse(combo.model().item(combo.findData(self.MESH)).isEnabled())
+            self.assertEqual(combo.findData(self.MESH), -1)
             dialog._set_resolution_key(self.MESH)
             self.assertEqual(dialog._resolution_key(), '자동')
             stock = self.apply(viewer, resolution=self.MESH)

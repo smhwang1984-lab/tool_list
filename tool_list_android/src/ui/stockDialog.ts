@@ -2,7 +2,7 @@
 import { getPref, setPref } from '../platform/prefs';
 import {
   RES_CPU_KEYS, RES_GPU_KEYS, RES_GROUP_CPU, RES_GROUP_GPU, RES_GROUP_MESH, RES_MESH_KEYS, gpuAvailability,
-  normalizeResolutionKey, resolutionLabel, simResolutionOf, type SimResolution,
+  dialogResolutionKey, meshTolOf, normalizeResolutionKey, RES_SHOW_ALL, resolutionLabel, simResolutionOf, type SimResolution,
 } from '../sim/resolutionKeys';
 import { AXES, DIM_KEYS, StockSpec, parseStockSizeComment, type Axis, type Bounds, type DimKey, type Reference } from '../sim/stock';
 import type { CollisionOptions } from '../sim/collision';
@@ -110,8 +110,14 @@ export function showStockDialog(ctx: StockDialogContext): void {
     body.append(row(`${a} 기준 / 이동`, refSelects[a], offInputs[a]));
   }
   // 해상도: 엔진별 두 묶음(원본 v2.7.1). 고해상도 엔진(GPU)은 이 기기가 WebGL2 하드웨어 그래픽을 쓸 수 있을 때만 열린다.
+  // v2.6.0: 기본은 초고정밀(솔리드) 오차만 보인다(RES_SHOW_ALL). 나머지 엔진은 숨기기만 했다.
+  const resKey = RES_SHOW_ALL ? normalizeResolutionKey : dialogResolutionKey;
   const resSelect = el('select');
-  {
+  if (!RES_SHOW_ALL) {
+    for (const k of RES_MESH_KEYS) resSelect.append(new Option(`${meshTolOf(k)} mm`, k));
+    resSelect.value = resKey(s.resolution);
+    resSelect.title = '초고정밀(솔리드)의 형상 오차입니다. 값이 클수록 빨리 끝납니다. 이동이 많으면 오래 걸립니다.';
+  } else {
     const group = (label: string, keys: readonly string[], disabled: boolean): void => {
       const g = document.createElement('optgroup');
       g.label = label;
@@ -122,9 +128,9 @@ export function showStockDialog(ctx: StockDialogContext): void {
     const gpu = gpuAvailability();
     group(gpu.ok ? RES_GROUP_GPU : `${RES_GROUP_GPU} — 사용할 수 없음`, RES_GPU_KEYS, !gpu.ok);
     group(RES_GROUP_MESH, RES_MESH_KEYS, false);
-    resSelect.value = normalizeResolutionKey(s.resolution);
+    resSelect.value = resKey(s.resolution);
     resSelect.title = '기본 엔진(CPU): 셀 크기(mm)로 고릅니다.\n고해상도 엔진(GPU): 소재 긴 변의 칸 수로 고릅니다.'
-      + '\n초고정밀 엔진(솔리드): 격자 없이 공구가 쓸고 간 입체를 빼는 방식이라 벽·모서리가 정확합니다(형상 오차 0.005 / 0.01 / 0.1 mm 중 선택, 클수록 빨리 끝납니다). 이동이 많으면 오래 걸립니다.'
+      + '\n초고정밀 엔진(솔리드): 격자 없이 공구가 쓸고 간 입체를 빼는 방식이라 벽·모서리가 정확합니다(형상 오차는 클수록 빨리 끝납니다). 이동이 많으면 오래 걸립니다.'
       + (gpu.ok ? `\n그래픽: ${gpu.renderer || '확인됨'}` : `\nGPU 사용 불가: ${gpu.reason}`);
   }
   { const r = row('해상도', resSelect); r.classList.add('single'); body.append(r); }
@@ -209,6 +215,7 @@ export function showStockDialog(ctx: StockDialogContext): void {
     const st = ctx.status();
     collisionLabel.textContent = ctx.collision.summary();
     zoomBtn.disabled = !ctx.canZoom();
+    zoomRow.hidden = !RES_SHOW_ALL && zoomBtn.disabled && !st.zoom;     // 솔리드는 셀이 없어 확대 계산을 쓰지 않는다
     zoomClearBtn.hidden = !st.zoom;
     const parts: string[] = [];
     if (st.hasStock && st.mesh) parts.push(`초고정밀(솔리드) · 형상 오차 ${st.resolution}mm · 삼각형 ${st.meshTris.toLocaleString()}개 · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
@@ -261,7 +268,7 @@ export function showStockDialog(ctx: StockDialogContext): void {
     const ref = {} as Record<Axis, Reference>;
     const offset = {} as Record<Axis, number>;
     for (const a of AXES) { ref[a] = refSelects[a].value as Reference; offset[a] = parseFloat(offInputs[a].value) || 0; }
-    const saved: Saved = { dims, axisOf, ref, offset, resolution: normalizeResolutionKey(resSelect.value), enabled: enable.checked, seenComment: commentKey || s.seenComment };
+    const saved: Saved = { dims, axisOf, ref, offset, resolution: resKey(resSelect.value), enabled: enable.checked, seenComment: commentKey || s.seenComment };
     setPref(KEY, JSON.stringify(saved));
   };
 
@@ -277,7 +284,7 @@ export function showStockDialog(ctx: StockDialogContext): void {
         const b = spec.bounds();
         if (!(b.X[1] > b.X[0] && b.Y[1] > b.Y[0] && b.Z[1] > b.Z[0])) { toast('소재 치수가 0 이하입니다.'); return false; }
         // 못 쓰는 gpu 키가 와도(저장값 등) normalize 가 기본 엔진 자동으로 바로잡는다.
-        const res = simResolutionOf(normalizeResolutionKey(resSelect.value));
+        const res = simResolutionOf(resKey(resSelect.value));
         save();
         ctx.collision.setOptions(readCollision());
         ctx.apply(spec, res, enable.checked);

@@ -32,7 +32,8 @@ class MeshEngineTests(unittest.TestCase):
                 self.assertLessEqual(r * (1 - math.cos(math.pi / n)), nm.MESH_CHORD_TOL + 1e-12)
 
     def test_tolerance_options(self):
-        self.assertEqual(nm.ENGINE_TOLS, {'mesh:ultra': 0.005, 'mesh:0.01': 0.01, 'mesh:0.1': 0.1})
+        self.assertEqual(nm.ENGINE_TOLS, {'mesh:0.2': 0.2, 'mesh:0.1': 0.1, 'mesh:0.05': 0.05, 'mesh:0.01': 0.01, 'mesh:ultra': 0.005})
+        self.assertEqual(list(nm.ENGINE_TOLS.values()), [0.2, 0.1, 0.05, 0.01, 0.005])      # 목록 순서
         for key, tol in nm.ENGINE_TOLS.items():
             self.assertEqual(nm.engine_tolerance(key), tol)
             self.assertEqual(nm.engine_key(tol), key)
@@ -194,8 +195,8 @@ class MeshEngineViewerTests(unittest.TestCase):
         viewer._sim_advance_to_seq(5)
         self.assertTrue(viewer.sim_wait())
         self.assertGreater(viewer.sim_stock.volume(), end_volume)
-        # v3.1.0: 오차 0.01 / 0.1 mm도 같은 엔진
-        for key, tol in (('mesh:0.01', 0.01), ('mesh:0.1', 0.1)):
+        # v3.2.0: 다른 오차도 같은 엔진
+        for key, tol in (('mesh:0.2', 0.2), ('mesh:0.1', 0.1), ('mesh:0.05', 0.05), ('mesh:0.01', 0.01)):
             self.assertEqual(nv.normalize_resolution_key(key, gpu_available=False), key)
             self.assertIn('%g mm' % tol, nv.sim_resolution_label(key))
             viewer.apply_stock_spec(make_spec(), key, True)

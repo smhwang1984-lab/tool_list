@@ -177,9 +177,9 @@ def main(argv):
             area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
             for cid, a in zip(cids[keep].tolist(), area.tolist()):
                 areas[str(cid)] = areas.get(str(cid), 0.0) + a
-        # v3.1.0: 오차 0.01 / 0.1 mm도 두 앱이 같은 부피인지 본다
+        # v3.2.0: 고를 수 있는 다른 오차도 두 앱이 같은 부피인지 본다
         tol_volume = {}
-        for tol in (0.01, 0.1):
+        for tol in (0.01, 0.05, 0.1, 0.2):
             other = nc_sim_mesh.MeshStock(bounds, tall_tools=not tilted, tol=tol)
             other.cut_batch(seg['p0'][:n], seg['p1'][:n], viewer._sim_tools, seg['slot'][:n], seg['rapid'][:n],
                             seg['color'][:n], src_lines=seg['src'][:n], seqs=seg['seq1'][:n], **extra)

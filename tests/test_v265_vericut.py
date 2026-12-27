@@ -192,3 +192,62 @@ def test_first_rotation_starts_from_origin_at_same_speed(viewer):
     biggest = max(abs(d) for d in viewer._table_anim_delta)
     assert abs(viewer._table_anim_duration - biggest / viewer.rotary_speed) < 1e-6
     viewer.table_anim_finish()
+
+
+INDEX_PROGRAM = """M6 T6
+G0 G90 G54
+G49
+G69
+G28 G91 Z0.
+G0 G90
+A-90. C0.
+G68.2 X0. Y0. Z0. I0. J-90. K0.
+G53.1
+G43 Z50. H6
+G0 X0. Y0.
+G1 Z-5. F500
+G0 Z50.
+G49
+G69
+G28 G91 Z0.
+G0 G90
+A-90. C-90.
+G68.2 X0. Y0. Z0. I-90. J-90. K0.
+G53.1
+G43 Z50. H6
+G1 Z-5. F500
+G0 Z50.
+G49
+G69
+G28 G91 Y0. A0. C0.
+M30"""
+
+
+def test_index_rotation_continues_from_the_last_angle(viewer):
+    """v3.2.0: G69 뒤에 0°로 돌아가지 않고 마지막 각도에서 이어서 돈다."""
+    _run(viewer, nvw.MACHINE_5AXIS_AC, INDEX_PROGRAM)
+    viewer.table_rotation_on = True
+    viewer.set_pg_match_mode(True)
+    at = lambda line: tuple(round(v, 3) + 0.0 for v in viewer._table_target_info(viewer.line_to_seq[line])[1:])
+    assert viewer._table_target_info(viewer.line_to_seq[4]) is None          # 아직 회전 지령이 없다
+    assert at(6) == (-90.0, 0.0, 0.0)                                       # A-90 C0 지령 줄에서 바로 돈다
+    assert [at(k) for k in (11, 13, 14, 15, 16)] == [(-90.0, 0.0, 0.0)] * 5   # G49·G69·원점 복귀 — 그대로
+    assert at(17) == at(21) == (-90.0, 0.0, -90.0)
+    assert at(24) == (-90.0, 0.0, -90.0) and at(25) == (0.0, 0.0, 0.0)      # A0 C0 지령이 있을 때만 원점으로
+    changes = [k for k in range(27) if viewer.table_rotation_changes_at(viewer.line_to_seq[k])]
+    assert changes == [6, 17, 25]
+    viewer.set_cursor_seq(viewer.line_to_seq[16])
+    viewer.table_anim_speed = 100
+    viewer.set_cursor_seq(viewer.line_to_seq[17])
+    assert viewer._table_anim_start[1:] == (-90.0, 0.0, 0.0)                # 0,0,0에서 시작하지 않는다
+    viewer.table_anim_finish()
+    viewer.table_anim_speed = None
+    # 경사면이 풀린 구간의 좌표는 기계 쪽 좌표라 돌리지 않는다
+    assert list(viewer._tool_world_point(viewer.line_to_seq[15], [1.0, 2.0, 3.0])) == [1.0, 2.0, 3.0]
+
+
+def test_tilted_cut_without_a_tilted_plane_is_not_held(viewer):
+    _run(viewer, nvw.MACHINE_5AXIS_AC, INDEX_PROGRAM.replace("G28 G91 Y0. A0. C0.", "G43 Z50. H6\nG1 X5. F500"))
+    viewer.set_pg_match_mode(True)
+    assert viewer._table_target_info(viewer.line_to_seq[25]) is None        # 형상 계산(+Z)과 어긋나지 않게 세워 둔다
+    assert viewer._table_target_info(viewer.line_to_seq[14]) is not None

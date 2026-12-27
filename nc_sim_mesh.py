@@ -6,7 +6,7 @@ display_mesh / to_mesh / rapid_cut_warnings ...)만 지켜서 뷰어가 엔진�
 
 방식 — 격자(셀) 없이 **솔리드(B-rep 삼각형 메쉬) 불리언**으로 깎는다. 상용 CAM 검증 프로그램처럼
 결과 형상의 정밀도가 셀 크기에 묶이지 않는다. 오차는 공구 회전체를 다각형으로 나눌 때의 현 오차
-(기본 MESH_CHORD_TOL 0.005 mm)뿐이다. v3.1.0부터 0.01 / 0.1 mm도 고를 수 있다(ENGINE_TOLS, 방식은 같다).
+(기본 MESH_CHORD_TOL 0.005 mm)뿐이다. v3.2.0부터 0.2 / 0.1 / 0.05 / 0.01 / 0.005 mm 중에서 고른다(ENGINE_TOLS, 방식은 같다).
   1) 공구(회전체, 팁 = 원점, 축 = +Z)를 현 오차 안의 볼록 다면체로 만든다(ToolSolid).
   2) 볼록 다면체가 직선으로 움직이며 쓸고 간 부피(스윕)는 정확히 민코프스키 합 P ⊕ [0, d]이다.
      앞을 보는 면은 끝점으로, 뒤를 보는 면은 시작점에 두고, 두 무리의 경계(실루엣) 모서리를 d 방향으로
@@ -41,7 +41,9 @@ except Exception as _exc:  # noqa: BLE001 - 배포본에 없으면 이 엔진만
 ENGINE_KEY = 'mesh:ultra'
 MESH_CHORD_TOL = 0.005          # 공구 회전체를 다각형으로 나눌 때 허용하는 현 오차(mm). 상용 CAM 검증 기본값(0.0127)보다 작다
 # v3.1.0: 저장 키 → 형상 오차(mm). 오차를 크게 잡으면 공구 다면체의 면 수와 스윕 수가 줄어 빨리 끝난다.
-ENGINE_TOLS = {ENGINE_KEY: MESH_CHORD_TOL, 'mesh:0.01': 0.01, 'mesh:0.1': 0.1}
+# 목록에 보이는 순서이기도 하다(v3.2.0: 0.2, 0.05 추가).
+ENGINE_TOLS = {'mesh:0.2': 0.2, 'mesh:0.1': 0.1, 'mesh:0.05': 0.05, 'mesh:0.01': 0.01, ENGINE_KEY: MESH_CHORD_TOL}
+DEFAULT_KEY = 'mesh:0.1'        # 저장된 값이 없거나 숨긴 엔진의 값일 때 고르는 오차
 PATH_ARC_TOL = 0.005            # 툴패스가 원호를 나눌 때 이미 쓴 현 오차 — 경로를 줄일 때는 남은 만큼(오차 - 이 값)만 쓴다
 MESH_MIN_SEGMENTS = 24          # 원 둘레 최소/최대 분할 수
 MESH_MAX_SEGMENTS = 160

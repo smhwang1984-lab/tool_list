@@ -7,8 +7,9 @@ import type { ToolGeometry } from '../src/core/latheInsertSpec';
 import { processNcLines } from '../src/core/toolpath';
 import { buildLatheProgram } from '../src/sim/latheSegments';
 import { LatheMeshStock } from '../src/sim/latheMeshStock';
+import { SimEngine } from '../src/sim/simEngine';
 import { LatheStockSpec } from '../src/sim/latheStock';
-import { createSimLayer } from '../src/viewer/simLayer';
+import { createSimLayer, type SimProgress } from '../src/viewer/simLayer';
 
 const lines = readFileSync(join(__dirname, 'fixtures', 'O4811.nc')).toString('latin1').split(/\r\n|\r|\n/);
 function fakeGeometry(): Record<string, ToolGeometry> {
@@ -37,10 +38,10 @@ const until = async (ok: () => boolean, ms = 30_000): Promise<void> => {
   const t = performance.now();
   while (!ok()) { if (performance.now() - t > ms) throw new Error('시간 초과'); await wait(5); }
 };
-function layer(): { sim: ReturnType<typeof createSimLayer>; tris: () => number; end: number } {
+function layer(onProgress: SimProgress = () => {}, parts?: number): { sim: ReturnType<typeof createSimLayer>; tris: () => number; end: number } {
   const res = processNcLines(lines, 'CNC 선반 (턴밀 포함)', {});
   const parent = new THREE.Group();
-  const sim = createSimLayer(parent, () => {});
+  const sim = createSimLayer(parent, () => {}, onProgress, null, parts);
   sim.setLive(true);
   sim.setProgram(buildLatheProgram(res, geometry), { kind: 'lathe', res, geometry });
   sim.setStock(new LatheStockSpec(60, 80, 5).bounds(), { mesh: 0.005 }, true);
@@ -53,6 +54,36 @@ function layer(): { sim: ReturnType<typeof createSimLayer>; tris: () => number; 
 
 describe('초고정밀 미리 보기', () => {
   afterEach(() => { vi.restoreAllMocks(); });
+
+  // 이 파일의 첫 시험이라 솔리드 라이브러리를 아직 불러오지 않았다 — 휴대폰에서 처음 [적용]할 때와 같다
+  it('라이브러리를 불러오는 중에 요청해도 진행률이 오르고, 끝나면 사라진다', async () => {
+    const seen: [boolean, number][] = [];
+    const { sim, end } = layer((busy, pct) => seen.push([busy, pct]), 3);
+    sim.setTarget(end, true);
+    await until(() => !sim.status().busy);
+    expect(seen.some(([busy, pct]) => busy && pct > 0.05 && pct < 1)).toBe(true);
+    expect(seen.at(-1)![0]).toBe(false);
+    sim.dispose();
+  }, 60_000);
+
+  it('진행률을 안 보내는 스레드가 있어도 계산이 끝나면 문구가 사라진다', async () => {
+    const handle = SimEngine.prototype.handle, engines: SimEngine[] = [];
+    vi.spyOn(SimEngine.prototype, 'handle').mockImplementation(function (this: SimEngine, m) {
+      if (!engines.includes(this)) engines.push(this);
+      handle.call(this, m.t === 'target' && engines.indexOf(this) === 1 ? { ...m, show: false } : m);
+    });
+    const seen: boolean[] = [];
+    const { sim, end } = layer((busy) => seen.push(busy), 3);
+    sim.setTarget(end, true);
+    await until(() => !sim.status().busy);
+    expect(seen).toContain(true);
+    expect(seen.at(-1)).toBe(false);
+    // 소재를 지우거나 다른 줄로 옮겨도 남지 않는다
+    sim.setTarget(10, true);
+    sim.setStock(null, null, false);
+    expect(seen.at(-1)).toBe(false);
+    sim.dispose();
+  }, 60_000);
 
   it('솔리드가 느려도 형상이 바로 보이고 재생이 기다리지 않는다. 끝나면 솔리드로 바뀐다', async () => {
     const cut = LatheMeshStock.prototype.cutRange;

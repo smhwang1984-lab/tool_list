@@ -2,7 +2,7 @@
 import { getPref, setPref } from '../platform/prefs';
 import { LatheStockSpec } from '../sim/latheStock';
 import {
-  LATHE_MESH_SLOW_MOVES, LATHE_RES_CPU_KEYS, normalizeLatheResolutionKey, RES_GROUP_CPU, RES_GROUP_MESH, RES_MESH_KEYS, resolutionLabel,
+  LATHE_MESH_SLOW_MOVES, LATHE_RES_CPU_KEYS, dialogResolutionKey, meshTolOf, normalizeLatheResolutionKey, RES_GROUP_CPU, RES_GROUP_MESH, RES_MESH_KEYS, RES_SHOW_ALL, resolutionLabel,
   simResolutionOf, type SimResolution,
 } from '../sim/resolutionKeys';
 import type { SimStatus } from '../viewer/simLayer';
@@ -38,13 +38,14 @@ export function showLatheStockDialog(ctx: LatheStockDialogContext): void {
   const row = (label: string, ...c: HTMLElement[]): HTMLElement => { const r = el('div', { class: 'stock-row' }); const n = el('span'); n.textContent = label; r.append(n, ...c); return r; };
   const dia = num(s.diameter), len = num(s.length), fz = num(s.frontZ), bore = num(s.bore);
   const resSel = el('select');
-  for (const [label, keys] of [[RES_GROUP_CPU, LATHE_RES_CPU_KEYS], [RES_GROUP_MESH, RES_MESH_KEYS]] as const) {
+  if (!RES_SHOW_ALL) for (const k of RES_MESH_KEYS) resSel.append(new Option(`${meshTolOf(k)} mm`, k));
+  else for (const [label, keys] of [[RES_GROUP_CPU, LATHE_RES_CPU_KEYS], [RES_GROUP_MESH, RES_MESH_KEYS]] as const) {
     const g = document.createElement('optgroup');
     g.label = label;
     for (const k of keys) g.append(new Option(resolutionLabel(k), k));
     resSel.append(g);
   }
-  resSel.value = normalizeLatheResolutionKey(s.resolution);
+  resSel.value = (RES_SHOW_ALL ? normalizeLatheResolutionKey : dialogResolutionKey)(s.resolution);
   const margin = num(2);
   const fit = el('button', { type: 'button' });
   fit.textContent = '툴패스 범위에 맞추기';
@@ -62,7 +63,7 @@ export function showLatheStockDialog(ctx: LatheStockDialogContext): void {
   const lineLabel = el('label', { class: 'stock-enable' });
   lineLabel.append(lineCheck, document.createTextNode(' 툴패스 선 표시 (끄면 가공 형상이 잘 보입니다)'));
   const note = el('div', { class: 'stock-note' });
-  note.textContent = '소재는 앞면 Z 에서 -Z 쪽으로 길이만큼, 중심축은 X0 입니다. 선삭·홈·나사(G76, 피치 간격 V홈)·중심 드릴/엔드밀을 깎고, 턴밀(M35) 이동은 3D 복셀로 깎습니다. 초고정밀(솔리드)을 고르면 격자 없이 단면과 입체에서 바로 빼서 벽·모서리가 정확합니다(형상 오차 0.005 / 0.01 / 0.1 mm 중 선택, 클수록 빨리 끝납니다). 초고정밀은 기본 엔진 형상을 먼저 보여 주고 계산이 끝나면 바뀝니다. 3/4·1/2·원통 보기는 뷰어의 [단면] 버튼으로 바꿉니다.';
+  note.textContent = '소재는 앞면 Z 에서 -Z 쪽으로 길이만큼, 중심축은 X0 입니다. 선삭·홈·나사(G76, 피치 간격 V홈)·중심 드릴/엔드밀과 턴밀(M35)을 깎습니다. 해상도는 초고정밀(솔리드)의 형상 오차이고, 값이 클수록 빨리 끝납니다. 거친 형상을 먼저 보여 주고 계산이 끝나면 정밀한 형상으로 바뀝니다. 재생하면 소재가 C축만큼 함께 돕니다. 3/4·1/2·원통 보기는 뷰어의 [단면] 버튼으로 바꿉니다.';
   const statusLabel = el('div', { class: 'stock-status' });
   body.append(enableLabel, lineLabel, note, statusLabel);
 
@@ -72,13 +73,13 @@ export function showLatheStockDialog(ctx: LatheStockDialogContext): void {
     if (st.hasStock && st.mesh) parts.push(`초고정밀(솔리드) · 형상 오차 ${st.resolution}mm · 삼각형 ${st.meshTris.toLocaleString()}개 · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
     else if (st.hasStock) parts.push(`선반 격자 ${st.nx}×${st.ny} (${(st.cells / 1000).toFixed(0)}천 칸, ${st.resolution}mm) · 깎은 선분 ${st.cutSegments}/${st.totalSegments}${st.busy ? ' · 계산 중…' : ''}`);
     if (st.meshError) parts.push(st.meshError);
-    if (st.engine === 'lathe3d' && !st.mesh) parts.push('턴밀(M35)이 있어 3D 복셀로 계산합니다(선삭 세부는 복셀 크기로 표시됩니다).');
+    if (st.hasStock && st.engine === 'lathe3d' && !st.mesh) parts.push('턴밀(M35)이 있어 3D 복셀로 계산합니다(선삭 세부는 복셀 크기로 표시됩니다).');
     const inf = ctx.info();
     if (inf && resSel.value.startsWith('mesh:') && inf.turnmillMoves > LATHE_MESH_SLOW_MOVES) parts.push(`턴밀 이동이 ${inf.turnmillMoves.toLocaleString()}개라 초고정밀 계산이 오래 걸릴 수 있습니다.`);
     if (inf) {
       if (inf.turnmillMoves) {
         const done = inf.turnmillMoves - inf.turnmillSkipped;
-        parts.push(done > 0 ? `턴밀(M35) 이동 ${done}개를 ${st.mesh ? '솔리드' : '3D 복셀'}로 계산` : `턴밀(M35) 이동 ${inf.turnmillMoves}개 — 계산할 수 있는 턴밀 공구가 없음`);
+        parts.push(done > 0 ? `턴밀(M35) 이동 ${done}개를 ${st.hasStock && !st.mesh ? '3D 복셀' : '솔리드'}로 계산` : `턴밀(M35) 이동 ${inf.turnmillMoves}개 — 계산할 수 있는 턴밀 공구가 없음`);
         if (inf.turnmillSkipped && done > 0) parts.push(`공구 형상이 없어 제외된 턴밀 이동 ${inf.turnmillSkipped}개`);
         if (inf.axisCorrected) parts.push(`진입 방향이 평면과 어긋나 평면 기준으로 공구 축을 정한 가공 ${inf.axisCorrected}곳`);
       }

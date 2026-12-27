@@ -8,7 +8,7 @@ import { processNcLines } from '../src/core/toolpath';
 import { buildSimProgram, toolpathBounds } from '../src/sim/segments';
 import { toolShapeFromValues, type ToolValues } from '../src/sim/toolShape';
 import { circleSegments, loadMeshModule, mergeCollinear, MeshStock, ToolSolid } from '../src/sim/meshStock';
-import { normalizeResolutionKey, resolutionLabel, simResolutionOf } from '../src/sim/resolutionKeys';
+import { dialogResolutionKey, meshTolOf, normalizeResolutionKey, RES_MESH_KEYS, resolutionLabel, simResolutionOf } from '../src/sim/resolutionKeys';
 
 const DIR = join(__dirname, 'golden', 'mesh');
 const FIX = join(__dirname, 'fixtures');
@@ -35,7 +35,11 @@ beforeAll(async () => { M = await loadMeshModule(); });
 describe('초고정밀 엔진 — 단위', () => {
   it('해상도 목록 키', () => {
     expect(normalizeResolutionKey('mesh:ultra', false)).toBe('mesh:ultra');
-    for (const [key, tol] of [['mesh:ultra', 0.005], ['mesh:0.01', 0.01], ['mesh:0.1', 0.1]] as const) {
+    expect(RES_MESH_KEYS.map(meshTolOf)).toEqual([0.2, 0.1, 0.05, 0.01, 0.005]);
+    // v2.6.0: 소재 창에는 솔리드 오차만 보인다. 숨긴 엔진으로 저장된 값도 솔리드 오차로 연다
+    for (const [saved, key] of [['자동', 'mesh:0.1'], ['0.05', 'mesh:0.05'], ['0.2', 'mesh:0.2'], ['0.02', 'mesh:0.1'], ['gpu:max', 'mesh:0.1'],
+      ['mesh:ultra', 'mesh:ultra'], [undefined, 'mesh:0.1']] as const) expect(dialogResolutionKey(saved)).toBe(key);
+    for (const [key, tol] of [['mesh:0.2', 0.2], ['mesh:0.1', 0.1], ['mesh:0.05', 0.05], ['mesh:0.01', 0.01], ['mesh:ultra', 0.005]] as const) {
       expect(normalizeResolutionKey(key, false)).toBe(key);
       expect(simResolutionOf(key)).toEqual({ mesh: tol });
       expect(resolutionLabel(key)).toBe(`초고정밀 (솔리드 · 오차 ${tol} mm)`);

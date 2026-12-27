@@ -15,8 +15,18 @@ export const RES_GROUP_CPU = '기본 엔진 · CPU';
 export const RES_GROUP_GPU = '고해상도 엔진 · GPU';
 // v2.3.0(원본 v2.9.0): 초고정밀 엔진(sim/meshStock.ts) — 격자 없이 솔리드 불리언(오픈소스 Manifold, WebAssembly)으로 깎는다.
 // 기존 두 엔진은 그대로 두고 묶음 하나를 더 붙인다. 라이브러리는 처음 고를 때 계산 스레드가 불러온다(못 부르면 기본 엔진).
-// v2.5.0(원본 v3.1.0): 형상 오차를 0.005 / 0.01 / 0.1 mm 중에서 고른다. 방식은 같고, 값이 클수록 빨리 끝난다.
-export const RES_MESH_KEYS = ['mesh:ultra', 'mesh:0.01', 'mesh:0.1'] as const;
+// v2.6.0(원본 v3.2.0): 형상 오차를 0.2 / 0.1 / 0.05 / 0.01 / 0.005 mm 중에서 고른다. 방식은 같고, 값이 클수록 빨리 끝난다.
+export const RES_MESH_KEYS = ['mesh:0.2', 'mesh:0.1', 'mesh:0.05', 'mesh:0.01', 'mesh:ultra'] as const;
+/** 저장된 값이 없거나 숨긴 엔진의 값일 때 고르는 오차 — 원본 nc_sim_mesh.DEFAULT_KEY */
+export const RES_MESH_DEFAULT = 'mesh:0.1';
+/** v2.6.0(사용자 요청): 소재 창에는 솔리드 오차 다섯 가지만 보인다. 기본·고해상도 엔진은 지우지 않고 목록에서만 숨긴다 —
+ *  먼저 보여 주는 거친 형상과, 솔리드를 못 쓰거나 실패했을 때 계속 쓴다. true 면 예전 묶음도 보인다(원본 SIM_RES_SHOW_ALL). */
+export const RES_SHOW_ALL: boolean = false;
+/** 소재 창 목록에 있는 키로 바로잡는다. 예전에 저장한 셀 크기(0.05/0.1/0.2)는 같은 숫자의 솔리드 오차로 연다 — 원본 dialog_resolution_key */
+export function dialogResolutionKey(key: unknown): string {
+  const k = typeof key === 'string' ? key : '', solid = RES_MESH_KEYS as readonly string[];
+  return solid.includes(k) ? k : solid.includes(`mesh:${k}`) ? `mesh:${k}` : RES_MESH_DEFAULT;
+}
 /** 솔리드 엔진 키의 형상 오차(mm) — 원본 nc_sim_mesh.ENGINE_TOLS */
 export const meshTolOf = (key: string): number => (key === 'mesh:ultra' ? 0.005 : parseFloat(key.slice(5)) || 0.005);
 export const RES_GROUP_MESH = '초고정밀 엔진 · 솔리드';

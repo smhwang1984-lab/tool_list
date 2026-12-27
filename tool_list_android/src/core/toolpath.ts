@@ -48,7 +48,7 @@ export interface MachineSpec {
 }
 
 /** 'ac' = A→C, 'bc' = B→C, 'b4' = 4축 B */
-export type TableRot = ['ac' | 'bc' | 'b4', number, number, number];
+export type TableRot = ['ac' | 'bc' | 'b4' | 'lathe', number, number, number];
 
 export interface ToolpathResult {
   tool_paths: Map<string, PathPoint[]>;
@@ -74,6 +74,10 @@ export interface ToolpathResult {
   seq_to_table_rot?: Map<number, TableRot | null>;
   /** 원본 v2.6.5 seq_table_follow: 동시 5축 이동 seq */
   seq_table_follow?: Set<number>;
+  /** 원본 v3.2.0 seq_table_hold: 경사면이 풀린 구간에서 테이블이 멈춰 있는 각도 */
+  seq_table_hold?: Map<number, TableRot>;
+  /** 원본 v3.2.0 _lathe_cut_seqs: 선반 절삭 이동 seq (C축이 재생을 그대로 따른다) */
+  lathe_cut_seqs?: Set<number>;
   /** v2.6.4: 재생 바 [모달 정보] (원본 viewer.modal_timeline) */
   modal_timeline?: ModalTimeline;
   line_lathe_map: Map<number, LatheLineInfo>;
@@ -543,6 +547,26 @@ export function aAxisPrefersNegative(specs: MachineSpec | undefined): boolean {
   return Math.abs(parts[0]!) >= Math.abs(parts[1]!);
 }
 
+/**
+ * 원본 v3.2.0 table_hold_angles: 경사면(G68.2)·G43.4가 풀린 구간에서 테이블이 멈춰 있는 각도.
+ * G69는 좌표계만 취소하고 회전축은 그대로 두므로, 다음 A/B/C 지령이나 다음 경사면까지 마지막 각도를 유지한다
+ * (예전에는 0°로 돌아갔다가 다시 돌았다). 그 구간에서 기운 채로 깎는 프로그램은 형상 계산이 +Z 축으로 보므로 유지하지 않는다.
+ */
+export function tableHoldAngles(entries: readonly (readonly [number, TableRot | null, TableRot])[], cutSeqs: ReadonlySet<number>): Map<number, TableRot> {
+  const hold = new Map<number, TableRot>();
+  let run: [number, TableRot][] = [], keep = true, turned = false;
+  const close = (): void => { if (keep) for (const [s, a] of run) hold.set(s, a); run = []; keep = true; };
+  for (const [seq, rot, angles] of entries) {
+    if (rot) { close(); turned = true; continue; }
+    const tilted = [1, 2, 3].some((i) => Math.abs(angles[i] as number) >= 0.05);
+    turned ||= tilted;
+    if (turned) run.push([seq, angles]);
+    if (tilted && cutSeqs.has(seq)) keep = false;
+  }
+  close();
+  return hold;
+}
+
 export function processNcLines(lines: readonly string[], machineType: string, specs: MachineSpec | undefined): ToolpathResult {
   const res: ToolpathResult = {
     tool_paths: new Map(), process_tool_map: new Map(), process_first_line: new Map(), process_first_seq: new Map(),
@@ -560,6 +584,8 @@ export function processNcLines(lines: readonly string[], machineType: string, sp
   res.machine_auto_note = '';
   res.seq_to_table_rot = new Map();
   res.seq_table_follow = new Set();
+  const tableAngles: [number, number, number] = [0, 0, 0]; // 원본 v3.2.0: 지금까지의 지령으로 본 회전축의 실제 각도(A, B, C)
+  const tableEntries: [number, TableRot | null, TableRot][] = [];
   const aNegative = aAxisPrefersNegative(specs);
   if (!isLathe && !is4 && !is5ac && !is5bc) {
     const detected = detectRotaryMachine(lines);
@@ -652,6 +678,7 @@ export function processNcLines(lines: readonly string[], machineType: string, sp
       if (millRefReturn && pos >= 3) modal[pos] = '0'; // 회전축 원점 복귀 — 원점은 0°
       else if (millIncremental && !millRefReturn) modal[pos] = addIncrementalWord(modal[pos]!, m[1]!);
       else modal[pos] = m[1]!;
+      if (pos >= 3 && !isLathe) tableAngles[pos - 3] = millRefReturn ? 0 : f(m) + (millIncremental ? tableAngles[pos - 3]! : 0);
     });
     res.modal_state_map.set(idx, [...modal]);
     res.seq_to_modal_state.set(seqPos, [...modal]);
@@ -778,6 +805,8 @@ export function processNcLines(lines: readonly string[], machineType: string, sp
           tableRot = [kind, Number.parseFloat(modal[3]!), Number.parseFloat(modal[4]!), Number.parseFloat(modal[5]!)];
           tableC = tableRot[3];
         }
+        if (tableRot) { tableAngles[0] = tableRot[1]; tableAngles[1] = tableRot[2]; tableAngles[2] = tableRot[3]; }
+        tableEntries.push([seqPos, tableRot, [kind, is5ac ? tableAngles[0] : 0, is5ac ? 0 : tableAngles[1], tableAngles[2]]]);
       }
       res.seq_to_table_rot!.set(seqPos, tableRot);
     }
@@ -880,6 +909,7 @@ export function processNcLines(lines: readonly string[], machineType: string, sp
         activeMatrix = fiveAxisRotationMatrix(machineType, pendI, pendJ, pendK, pendP, pendQ);
         activeOrigin = [...pendingOrigin];
         g68Pending = false;
+        if (allcloseEye(activeMatrix)) tableAngles.fill(0); // 원본 v3.2.0: 기울지 않은 면으로 인덱스 — 원점으로 돈다
       }
     }
     if (is4) {
@@ -1079,6 +1109,9 @@ export function processNcLines(lines: readonly string[], machineType: string, sp
   paths.delete(CLOSED_KEY);
   for (const [key, pts] of [...paths]) if (!pts.length) paths.delete(key);
   for (const key of [...res.process_tool_map.keys()]) if (!paths.has(key)) res.process_tool_map.delete(key);
+  const cutSeqs = new Set<number>();
+  for (const pts of paths.values()) for (const p of pts) if (p.valid && p.type !== 'G00') cutSeqs.add(p.seq);
+  if (isLathe) res.lathe_cut_seqs = cutSeqs; else res.seq_table_hold = tableHoldAngles(tableEntries, cutSeqs);
   computeMachiningTimes(res, isLathe, machineRapidFeed(specs));
   return res;
 }

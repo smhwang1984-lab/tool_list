@@ -222,11 +222,14 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
   let partsChanged = false;
   let helpers: { send: (m: InMsg) => void; stop: () => void }[] = [];
   let partError = '';
-  /** pct 2 = 그 스레드가 끝났다 */
-  const onPartProgress = (k: number, pct: number): void => {
-    partPct[k] = pct;
-    const least = Math.min(...partPct);
-    onProgress(least < 2, Math.min(1, least), previewOn);
+  // 화면 진행률(v2.6.0): 끝났는지는 스레드마다의 진행률 메시지가 아니라 "지금 목표까지 깎았다"는 상태(ack)로 정한다.
+  // 전에는 진행률을 한 번도 안 보낸 스레드가 있으면 계산이 끝나도 0%가 그대로 남았다.
+  let progressOn = false;
+  const paintProgress = (): void => {
+    if (!progressOn) return;
+    const done = partStatus.map((s) => s.ack === sentId);
+    progressOn = enabled && !crashed && done.includes(false);
+    onProgress(progressOn, partPct.reduce((n, p, k) => n + (done[k] ? 1 : Math.min(1, p)), 0) / partPct.length, previewOn);
   };
   const setParts = (n: number): void => {
     for (const h of helpers) h.stop();
@@ -258,11 +261,12 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
     if (m.t === 'solid') { solidWait.get(m.id)?.(m); solidWait.delete(m.id); return; }
     if (k >= partStatus.length) return;
     if ((from === 'gpu') !== useGpu) return;      // 지금 쓰지 않는 엔진의 늦은 메시지는 버린다
-    if (m.t === 'progress') { onPartProgress(k, m.busy ? m.pct : 2); return; }
+    if (m.t === 'progress') { partPct[k] = Math.max(partPct[k] ?? 0, m.pct); paintProgress(); return; }
     if (partError && m.status.mesh) return;       // 그만둔 솔리드 계산의 늦은 조각
     partStatus[k] = m.status;
     if (partStatus.length > 1 && m.status.meshError) { giveUpParts(m.status.meshError); return; }
     remote = mergeStatus(partStatus);
+    paintProgress();
     if (previewOn) {
       if (m.t === 'mesh') { partMesh[k] = m.mesh; partsChanged = true; }
       // 여러 스레드가 모두 같은 목표·같은 단면까지 끝냈을 때만 합친다
@@ -340,7 +344,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       worker.onmessage = (e: MessageEvent<OutMsg>) => on(e.data);
       worker.onerror = (e) => {
         const why = `가공 형상 계산 스레드 오류: ${e.message || '알 수 없음'}`;
-        if (failed) failed(why); else { crashed = why; onChange(); }
+        if (failed) failed(why); else { crashed = why; paintProgress(); onChange(); }
       };
       return { send: (m) => worker.postMessage(m), stop: () => worker.terminate() };
     } catch {
@@ -373,6 +377,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
   const applyStock = (b: Bounds | LatheBounds | null, resolution: SimResolution, on: boolean, zoom: boolean): void => {
     bounds = b;
     enabled = on && canMake(program, b);
+    paintProgress();
     if (!canMake(program, b)) { disposeMesh(); hideGpu(); group.visible = false; }
     const wantMesh = typeof resolution === 'object' && resolution !== null && 'mesh' in resolution && !zoom;
     const wantGpu = typeof resolution === 'object' && resolution !== null && 'gpu' in resolution && !!probe?.ok && !!b && 'X' in b;
@@ -443,6 +448,7 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
       enabled = on && canMake(program, bounds);
       group.visible = enabled;
       send({ t: 'enabled', on });
+      paintProgress();
       if (previewOn) { sendPreview?.({ t: 'enabled', on }); pick(); }
       onChange();
     },
@@ -450,8 +456,9 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
     setSection(m) { sectionMode = m; sendPreview?.({ t: 'section', m }); sendCpu({ t: 'section', m }); for (const h of helpers) h.send({ t: 'section', m }); gpuEngine?.handle({ t: 'section', m }); },
     setTarget(seq, show = false) {
       const m: InMsg = { t: 'target', seq, show, id: ++sentId };
-      if (seq !== lastSeq) { lastSeq = seq; targetAt = performance.now(); }
-      if (show) partPct = partPct.map(() => 0);
+      if (seq !== lastSeq) { lastSeq = seq; targetAt = performance.now(); if (!show && progressOn) { progressOn = false; onProgress(false, 1, previewOn); } }
+      if (show) { partPct = partPct.map(() => 0); progressOn = true; }
+      paintProgress();
       send(m);
       if (previewOn) { sendPreview?.(m); pick(); }
     },

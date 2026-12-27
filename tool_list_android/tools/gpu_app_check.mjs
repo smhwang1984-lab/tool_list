@@ -34,7 +34,7 @@ try {
   // 소재 치수는 주석에서 읽힌 값을 쓴다. [툴패스 범위에 맞추기]로 확실히 채운다.
   const fit = page.locator('button:has-text("툴패스 범위에 맞추기")');
   if (await fit.count()) await fit.click();
-  const sel = page.locator('select').filter({ has: page.locator('optgroup') }).first();
+  const sel = page.locator('dialog select:has(option[value="mesh:ultra"])');
   const opts = await sel.locator('option').evaluateAll((os) => os.map((o) => `${o.value}${o.disabled ? '(비활성)' : ''}`));
   console.log('해상도 목록', opts.join(' '));
   console.log('툴팁', (await sel.getAttribute('title'))?.replace(/\n/g, ' / '));

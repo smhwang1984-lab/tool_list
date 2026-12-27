@@ -36,8 +36,9 @@ try {
   await page.waitForTimeout(800);
   const open = () => page.locator('.tool-btn:has(span:text-is("소재"))').click();
   await open();
-  const sel = page.locator('dialog select:has(optgroup)');
-  check('해상도 묶음 두 개', JSON.stringify(await sel.locator('optgroup').evaluateAll((g) => g.map((x) => [x.label, x.children.length]))) === '[["기본 엔진 · CPU",5],["초고정밀 엔진 · 솔리드",3]]');
+  const sel = page.locator('dialog select:has(option[value="mesh:ultra"])');
+  const labels = await sel.locator('option').allTextContents();
+  check('해상도는 솔리드 오차 다섯 가지', labels.join() === '0.2 mm,0.1 mm,0.05 mm,0.01 mm,0.005 mm', labels.join());
   await page.click('dialog button:has-text("툴패스 범위에 맞추기")');
   await sel.selectOption(key);
   await page.screenshot({ path: `${out}/lathe_dialog.png` });
@@ -56,6 +57,7 @@ try {
   const during = await page.evaluate(() => window.__m.map((x) => x.cut));
   check('재생 중 형상 갱신', new Set(during).size >= 4, JSON.stringify(during));
   await page.evaluate(() => { window.__m = []; });
+  await page.evaluate(() => { const b = document.querySelector('.v-progress'); window.__p = []; const f = () => { const t = b.hidden ? '' : b.textContent; if (t !== window.__p.at(-1)) window.__p.push(t); }; f(); new MutationObserver(f).observe(b, { attributes: true, childList: true, characterData: true, subtree: true }); });
   const t0 = Date.now();
   await page.click('button:has-text("가공형상 즉시 보기")');
   const total = await page.evaluate(() => window.__total);
@@ -67,6 +69,9 @@ try {
   console.log(`계산 ${((Date.now() - t0) / 1000).toFixed(1)}초`);
   await page.waitForTimeout(500);
   await page.screenshot({ path: `${out}/lathe_solid.png` });
+  const shown = await page.evaluate(() => window.__p);
+  console.log(`진행률 문구 ${shown.length}번 바뀜: ${shown.slice(0, 4).join(' / ')} … ${shown.slice(-3).join(' / ')}`);
+  check('계산이 끝나면 진행률 문구가 사라진다', await page.locator('.v-progress').isHidden());
   await page.locator('button.v-section').click();
   await page.waitForTimeout(1500);
   await page.screenshot({ path: `${out}/lathe_half.png` });

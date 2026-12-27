@@ -130,12 +130,6 @@ describe('선반 초고정밀 — 원본 골든', () => {
       s.cutRange(prog, 0, g.cut_segments);
       expect(Math.abs(s.volume() / g.volume - 1), '체적').toBeLessThan(1e-4);
       expect(s.threadCutCount).toBe(g.thread_cut_count);
-      for (const [tol, volume] of Object.entries(g.tol_volume as Record<string, number>)) {
-        const other = new LatheMeshStock(M, new LatheStockSpec(g.spec.diameter, g.spec.length, g.spec.front_z, g.spec.bore).bounds(), prog.engine === 'lathe3d', Number(tol));
-        other.cutRange(prog, 0, g.cut_segments);
-        expect(Math.abs(other.volume() / volume - 1), `오차 ${tol}`).toBeLessThan(1e-4);
-        other.dispose();
-      }
       expect(s.rapidWarnings.map((w) => [w.src ?? -1, w.seq])).toEqual(g.rapid_warnings);
       const solid = s.solidMesh();
       expect(closedVolume(solid.positions, solid.indices).open, '열린 모서리').toBe(0);
@@ -152,6 +146,17 @@ describe('선반 초고정밀 — 원본 골든', () => {
         expect(Math.abs(area / g.display_area[sec] - 1), `${sec} 표시 면적`).toBeLessThan(file.startsWith('TurnMill') ? 1e-2 : 1e-3);
       }
       s.dispose();
+    }, 60_000);
+    it(`${file} — 다른 오차의 체적`, () => {
+      const g = JSON.parse(readFileSync(join(DIR, file), 'utf-8'));
+      const prog = programOf(decode(readFileSync(join(FIX, g.file))).split(/\r\n|\r|\n/).slice(0, g.line_count));
+      expect(Object.keys(g.tol_volume).map(Number).sort((a, b) => a - b)).toEqual([0.01, 0.05, 0.1, 0.2]);
+      for (const [tol, volume] of Object.entries(g.tol_volume as Record<string, number>)) {
+        const other = new LatheMeshStock(M, new LatheStockSpec(g.spec.diameter, g.spec.length, g.spec.front_z, g.spec.bore).bounds(), prog.engine === 'lathe3d', Number(tol));
+        other.cutRange(prog, 0, g.cut_segments);
+        expect(Math.abs(other.volume() / volume - 1), `오차 ${tol}`).toBeLessThan(1e-4);
+        other.dispose();
+      }
     }, 60_000);
   }
 });

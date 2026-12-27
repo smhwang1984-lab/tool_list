@@ -321,6 +321,7 @@ export class SimEngine {
     this.stock = this.makeStock();
     this.resetState();
     this.enabled = on && !!this.stock;
+    if (!this.enabled) this.showProgress = false;
     if (!this.stock) { this.hasMesh = false; this.post({ t: 'mesh', mesh: null, status: this.status() }); return; }
     this.refreshMesh();
     void this.pump();
@@ -334,7 +335,7 @@ export class SimEngine {
 
   private setTarget(seq: number | null, show: boolean, id: number): void {
     this.targetId = id;
-    if (show && this.enabled) this.showProgress = true;
+    if (show && (this.enabled || this.loading)) this.showProgress = true;   // 라이브러리를 불러오는 중에 온 요청도 진행률을 알린다
     if (this.target === seq && !show) { if (!this.running && !this.loading) { this.ackId = id; this.postStatus(); } return; }
     this.target = seq;
     if (this.enabled) void this.pump();

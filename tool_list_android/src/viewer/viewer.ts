@@ -278,21 +278,37 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
   const rotX = (d: number): THREE.Matrix4 => new THREE.Matrix4().makeRotationX((d * Math.PI) / 180);
   const rotY = (d: number): THREE.Matrix4 => new THREE.Matrix4().makeRotationY((d * Math.PI) / 180);
   const rotZ = (d: number): THREE.Matrix4 => new THREE.Matrix4().makeRotationZ((d * Math.PI) / 180);
-  /** 원본 _table_target_info: seq 시점 회전축 상태(종류, A, B, C 도). 테이블 회전을 보이지 않으면 null */
-  const tableInfo = (seq: number): TableRot | null => {
-    if (lathe || !pgMatch || !tableOn) return null;
+  /** 회전 상태가 적힌 마지막 seq (seq 이하). 없으면 null */
+  const tableKeyAt = (seq: number): number | null => {
     const map = result?.seq_to_table_rot;
     if (!map || !map.size) return null;
     if (tableKeysFor !== map) { tableKeys = [...map.keys()].sort((a, b) => a - b); tableKeysFor = map; }
     let lo = 0, hi = tableKeys.length;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (tableKeys[mid]! <= seq) lo = mid + 1; else hi = mid; }
-    if (lo === 0) return null;
-    return map.get(tableKeys[lo - 1]!) ?? null;
+    return lo === 0 ? null : tableKeys[lo - 1]!;
+  };
+  /** 원본 _table_target_info: seq 시점 회전축 상태(종류, A, B, C 도). 테이블 회전을 보이지 않으면 null.
+   * v2.6.0: 선반은 ['lathe', 0, 0, C] — 공구는 +X에 고정하고 경로·가공 형상이 주축 둘레로 함께 돈다 */
+  const tableInfo = (seq: number): TableRot | null => {
+    if (!pgMatch || !result) return null;
+    if (lathe) return ['lathe', 0, 0, result.seq_to_c_rot.get(seq) ?? 0];
+    if (!tableOn) return null;
+    const key = tableKeyAt(seq);
+    return key === null ? null : result.seq_to_table_rot!.get(key) ?? result.seq_table_hold?.get(key) ?? null;
+  };
+  /** 회전이 재생을 그대로 따르는 줄인가 — 동시 5축(G43.4)과 선반 절삭 이동 */
+  const tableFollows = (seq: number): boolean => !!(result?.seq_table_follow?.has(seq) || result?.lathe_cut_seqs?.has(seq));
+  /** 원본 _tool_world_point(v3.2.0): from 줄에서 정해진 공구 끝 좌표를 화면(기계 쪽) 좌표로. 경사면이 풀린 구간의 좌표는
+   * 이미 기계 쪽 좌표라, 소재가 기운 채 멈춰 있어도 돌리지 않는다 */
+  const toolToWorld = (p: THREE.Vector3, from: number, tm: { part: THREE.Matrix4 }): void => {
+    const key = tableKeyAt(from), rot = key === null ? null : result!.seq_to_table_rot!.get(key);
+    if (rot) p.applyMatrix4(sameRot(rot, tableInfo(seqNow)) ? tm.part : tableMatsOf(rot).part);
   };
   /** 원본 _table_rotation_matrices: 소재 회전(part)과 공구 방향(tool). 공구 축 Rᵀ·z 관계를 지켜 공구 모양·진입 방향·가공면이 같다.
    * A→C: (Rz(C)·Rx(A))ᵀ, B→C(원본 v2.6.2): (Rz(C)·Ry(B))ᵀ — 둘 다 공구는 수직, 4축 B: Ry(B)ᵀ */
   const tableMatsOf = (info: TableRot): { part: THREE.Matrix4; tool: THREE.Matrix4 } => {
     const [kind, a, b, c] = info;
+    if (kind === 'lathe') return { part: rotX(c), tool: new THREE.Matrix4() };
     if (kind === 'ac') return { part: rotZ(c).multiply(rotX(a)).transpose(), tool: new THREE.Matrix4() };
     if (kind === 'bc') return { part: rotZ(c).multiply(rotY(b)).transpose(), tool: new THREE.Matrix4() };
     return { part: rotY(b).transpose(), tool: new THREE.Matrix4() };
@@ -324,7 +340,7 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
     if (sameRot(target, tableGoal)) return;
     tableGoal = target;
     // 원본 v2.6.5: 동시 5축은 재생(이송 · 배속)을 그대로 따른다 — 바로 맞춘다
-    const follow = result?.seq_table_follow?.has(seq) ?? false;
+    const follow = tableFollows(seq);
     if (!playing || follow) { tableDisp = target; paintRotInfo(); return; }
     // 원본 v2.6.9: 재생 중 처음 나타나는 회전도 같은 속도로 — 장비 원점(A0 B0 C0)에서 출발한다
     if (!tableDisp) tableDisp = [target[0], 0, 0, 0] as TableRot;
@@ -355,13 +371,14 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
   };
   /** 원본 table_rotation_changes_at: 이 seq 에서 A·B·C 인덱스 회전(G43.4 동시 5축 제외)이 새로 일어나는가 */
   const tableRotationChangesAt = (seq: number): boolean => {
-    if (seq <= 0 || (result?.seq_table_follow?.has(seq) ?? false)) return false;
+    if (seq <= 0 || tableFollows(seq)) return false;
     const now = tableInfo(seq);
     if (!now) return false;
     let before = tableInfo(seq - 1);
     if (!before) before = [now[0], 0, 0, 0] as TableRot; // 원본 v2.6.9: 처음 나타나는 회전은 원점에서 출발
     else if (now[0] !== before[0]) return false;
-    return [1, 2, 3].some((i) => Math.abs((now[i] as number) - (before[i] as number)) >= 0.05);
+    const turn = ((((now[3] - before[3] + 180) % 360) + 360) % 360) - 180;       // C는 가까운 쪽으로 도는 양으로 본다
+    return [now[1] - before[1], now[2] - before[2], turn].some((d) => Math.abs(d) >= 0.05);
   };
   /** 한 프레임만큼 표시 각도를 목표 쪽으로 옮긴다. 옮겼으면 true */
   const tableStep = (dt: number): boolean => {
@@ -1120,16 +1137,15 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
       }
     }
     // 현재 위치 표시와 좌표
-    let c = result.seq_to_coord_map.get(seqNow);
-    if (!c) {
-      for (let k = seqNow - 1; k >= 0 && !c; k--) c = result.seq_to_coord_map.get(k);
-    }
+    let c = result.seq_to_coord_map.get(seqNow), cSeq = seqNow;
+    while (!c && cSeq > 0) c = result.seq_to_coord_map.get(--cSeq);
     // 선반 C축: 공구는 +X 센터에 고정되고 경로가 도는 것처럼 — 마커는 C 역회전, 진행 선은 C 만큼 회전(원본 v1.6.6)
     const cRot = lathe ? (result.seq_to_c_rot.get(seqNow) ?? 0) : 0;
     tableSync(seqNow);
     const tm = tableDisp ? tableMatsOf(tableDisp) : null;
     if (tm) workGroup.quaternion.setFromRotationMatrix(tm.part); else workGroup.quaternion.identity();
-    axes.quaternion.copy(workGroup.quaternion); // 원본 v2.6.0: 축 원점 표시도 소재와 함께 돈다
+    if (lathe) axes.quaternion.identity(); // 선반 축 표시는 기계 좌표다(소재만 돈다)
+    else axes.quaternion.copy(workGroup.quaternion); // 원본 v2.6.0: 축 원점 표시도 소재와 함께 돈다
     if (c) {
       let [mx, my, mz] = c;
       if (cRot) {
@@ -1138,10 +1154,11 @@ export function createViewer(host: HTMLElement, hooks: ViewerHooks = {}): Viewer
         [my, mz] = [my * cs - mz * sn, my * sn + mz * cs];
       }
       marker.position.set(mx, my, mz);
-      if (tm) marker.position.applyMatrix4(tm.part);
+      if (tm && !lathe) toolToWorld(marker.position, cSeq, tm);
       marker.visible = true;
     } else marker.visible = false;
-    for (const p of processes) for (const t of p.trace) t.obj.rotation.x = (cRot * Math.PI) / 180;
+    // 재생 중에는 workGroup이 경로와 가공 형상을 함께 돌린다. PG 매칭이 꺼져 있으면 예전처럼 진행 선만 돌린다
+    for (const p of processes) for (const t of p.trace) t.obj.rotation.x = tm ? 0 : (cRot * Math.PI) / 180;
     // 진입 방향 화살표
     entryArrow.visible = false;
     if (!lathe) {

@@ -2540,11 +2540,14 @@ SIM_RES_GPU_KEYS = ('gpu:auto', 'gpu:2048', 'gpu:4096', 'gpu:8192', 'gpu:max')
 SIM_RES_GROUP_CPU = '기본 엔진 · CPU'
 SIM_RES_GROUP_GPU = '고해상도 엔진 · GPU'
 # v2.9.0 초고정밀 엔진(nc_sim_mesh.MeshStock): 격자 없이 솔리드 불리언(오픈소스 Manifold)으로 깎는다.
-# 기존 두 엔진은 그대로 두고 묶음 하나를 더 붙인다. 저장 키는 'mesh:ultra'(0.005 mm), v3.1.0부터 'mesh:0.01', 'mesh:0.1'.
+# 기존 두 엔진은 그대로 두고 묶음 하나를 더 붙인다. 저장 키는 'mesh:ultra'(0.005 mm)와 'mesh:0.01' 등(nc_sim_mesh.ENGINE_TOLS).
 SIM_RES_MESH_KEYS = tuple(nc_sim_mesh.ENGINE_TOLS)
 SIM_RES_GROUP_MESH = '초고정밀 엔진 · 솔리드'
 # v3.0.0 선반 소재 창: 기본 엔진과 초고정밀(솔리드) 두 묶음. 선삭은 단면 계산이라 GPU 묶음이 없다.
 LATHE_RES_CPU_KEYS = ('자동', '0.02', '0.05', '0.1', '0.2')
+# v3.2.0(사용자 요청): 소재 창에는 솔리드 오차 다섯 가지만 보인다. 기본·고해상도 엔진은 지우지 않고 목록에서만 숨긴다 —
+# 솔리드를 못 쓰거나 계산이 실패했을 때, 안드로이드에서 먼저 보여 주는 거친 형상에 계속 쓴다. True면 예전 묶음도 보인다.
+SIM_RES_SHOW_ALL = False
 LATHE_MESH_SLOW_MOVES = 3000          # 턴밀 이동이 이보다 많으면 초고정밀 계산이 오래 걸린다고 알린다
 
 
@@ -2590,6 +2593,53 @@ def normalize_lathe_resolution_key(key):
     if key in LATHE_RES_CPU_KEYS or (key in SIM_RES_MESH_KEYS and mesh_engine_available()):
         return key
     return '자동'
+
+
+def dialog_resolution_key(key):
+    """v3.2.0: 소재 창 목록에 있는 키로 바로잡는다. 예전에 저장한 셀 크기(0.05/0.1/0.2)는 같은 숫자의 솔리드 오차로,
+    그 밖의 값은 기본 오차(0.1 mm)로 연다. 솔리드 엔진을 못 쓰면 기본 엔진 '자동'."""
+    if not mesh_engine_available():
+        return '자동'
+    key = str(key) if key is not None else ''
+    if key in SIM_RES_MESH_KEYS:
+        return key
+    return 'mesh:' + key if 'mesh:' + key in SIM_RES_MESH_KEYS else nc_sim_mesh.DEFAULT_KEY
+
+
+def fill_solid_resolution_combo(combo):
+    """v3.2.0: 해상도 목록을 솔리드 오차만으로 채운다(머리글 없음). 솔리드를 못 쓰는 PC는 기본 엔진 '자동' 하나."""
+    if not mesh_engine_available():
+        combo.addItem(sim_resolution_label('자동'), '자동')
+        combo.setToolTip('초고정밀(솔리드)을 쓸 수 없어 기본 엔진으로 계산합니다 — %s.' % nc_sim_mesh.unavailable_reason())
+        return
+    for key in SIM_RES_MESH_KEYS:
+        combo.addItem('%.3g mm' % nc_sim_mesh.engine_tolerance(key), key)
+    combo.setToolTip('초고정밀(솔리드)의 형상 오차입니다. 공구가 쓸고 간 입체를 소재에서 빼는 방식이라 벽·모서리가 정확합니다.\n'
+                     '값이 클수록 빨리 끝납니다. 이동이 많은 프로그램은 계산이 수 분 걸릴 수 있습니다.')
+    combo.setCurrentIndex(combo.findData(nc_sim_mesh.DEFAULT_KEY))
+
+
+def table_hold_angles(entries, cut_seqs):
+    """v3.2.0: 경사면(G68.2)·G43.4가 풀린 구간에서 테이블이 멈춰 있는 각도 — {seq: (종류, A, B, C)}.
+
+    entries: [(seq, 회전 상태 또는 None, (종류, A, B, C) 실제 각도)] 실행 순서. G69는 좌표계만 취소하고 회전축은
+    그대로 두므로, 다음 A/B/C 지령이나 다음 경사면까지 마지막 각도를 유지한다(예전에는 0°로 돌아갔다가 다시 돌았다).
+    그 구간에서 기운 채로 깎는 프로그램은 형상 계산이 +Z 축으로 보므로 소재를 세워 둔다(유지하지 않는다)."""
+    hold = {}
+    run, keep, turned = {}, True, False
+    for seq, rot, angles in list(entries) + [(None, True, None)]:
+        if rot is not None:
+            if keep:
+                hold.update(run)
+            run, keep, turned = {}, True, True
+            continue
+        tilted = any(abs(v) >= 0.05 for v in angles[1:])
+        turned = turned or tilted
+        if turned:
+            run[seq] = angles
+        if tilted and seq in cut_seqs:
+            keep = False
+    return hold
 
 
 def resolution_choice(key):
@@ -2722,7 +2772,8 @@ class StockDialog(QDialog):
         self._fill_resolution_combo()
         res_bar.addWidget(self.resolution_combo)
         res_bar.addSpacing(12)
-        res_bar.addWidget(QLabel('품질'))
+        self.quality_label = QLabel('품질')
+        res_bar.addWidget(self.quality_label)
         self.quality_combo = QComboBox()
         for value, label in NCViewerWidget.SIM_QUALITY_ITEMS:
             self.quality_combo.addItem(label, value)
@@ -3011,8 +3062,12 @@ class StockDialog(QDialog):
 
     def _fill_resolution_combo(self):
         """해상도 목록을 엔진별 두 묶음으로 채운다. 머리글 줄은 고를 수 없고,
-        이 PC가 고해상도 엔진을 쓸 수 없으면(gpu_engine_available) 그 묶음 항목도 흐리게 둔다."""
+        이 PC가 고해상도 엔진을 쓸 수 없으면(gpu_engine_available) 그 묶음 항목도 흐리게 둔다.
+        v3.2.0: SIM_RES_SHOW_ALL이 꺼져 있으면(기본) 솔리드 오차만 보인다."""
         combo = self.resolution_combo
+        if not SIM_RES_SHOW_ALL:
+            fill_solid_resolution_combo(combo)
+            return
         model = combo.model()
 
         def add_header(text):
@@ -3054,9 +3109,14 @@ class StockDialog(QDialog):
 
     def _resolution_key(self):
         key = self.resolution_combo.currentData()
+        if not SIM_RES_SHOW_ALL:
+            return dialog_resolution_key(key)
         return normalize_resolution_key(key, gpu_available=getattr(self, '_gpu_ok', False))
 
     def _set_resolution_key(self, key):
+        if not SIM_RES_SHOW_ALL:
+            self.resolution_combo.setCurrentIndex(max(0, self.resolution_combo.findData(dialog_resolution_key(key))))
+            return
         idx = self.resolution_combo.findData(normalize_resolution_key(key, gpu_available=getattr(self, '_gpu_ok', False)))
         if idx >= 0:
             self.resolution_combo.setCurrentIndex(idx)
@@ -3064,7 +3124,12 @@ class StockDialog(QDialog):
     def _on_resolution_changed(self, _index=None):
         # 품질(빠름·정밀)은 기본 엔진에만 있는 설정이다.
         engine, _value = resolution_choice(self._resolution_key())
-        self.quality_combo.setEnabled(engine == 'cpu')
+        self._show_quality(engine == 'cpu')
+
+    def _show_quality(self, on):
+        self.quality_combo.setEnabled(on)
+        for widget in (self.quality_label, self.quality_combo):
+            widget.setVisible(on or SIM_RES_SHOW_ALL)      # v3.2.0: 솔리드만 고를 때는 쓸 일이 없는 칸이다
 
     def _resolution_value(self):
         """뷰어(apply_stock_spec)에 넘기는 해상도. 기본 엔진은 셀 크기(mm, 자동이면 None),
@@ -3172,6 +3237,8 @@ class StockDialog(QDialog):
         if hasattr(self, 'zoom_button'):             # 선반 소재 창에는 확대 고정밀이 없다
             zoomed = getattr(self.viewer, 'sim_zoom_region', None) is not None
             self.zoom_button.setEnabled(self.viewer.can_quality_zoom())
+            # v3.2.0: 솔리드는 셀이 없어 확대 계산을 쓰지 않는다 — 기본 엔진으로 계산할 때만 보인다
+            self.zoom_button.setVisible(SIM_RES_SHOW_ALL or self.viewer.can_quality_zoom())
             self.zoom_clear_button.setVisible(zoomed)
 
     _refresh_status = refresh_status
@@ -3317,7 +3384,8 @@ class LatheStockDialog(QDialog):
         self.resolution_combo.currentIndexChanged.connect(self._on_resolution_changed)
         res_bar.addWidget(self.resolution_combo)
         res_bar.addSpacing(12)
-        res_bar.addWidget(QLabel('품질'))
+        self.quality_label = QLabel('품질')
+        res_bar.addWidget(self.quality_label)
         self.quality_combo = QComboBox()
         for value, label in NCViewerWidget.SIM_QUALITY_ITEMS:
             self.quality_combo.addItem(label, value)
@@ -3398,8 +3466,11 @@ class LatheStockDialog(QDialog):
     _refresh_status = refresh_status
 
     def _fill_resolution_combo(self):
-        """밀링 소재 창과 같은 묶음 머리글 목록(고해상도 GPU 묶음은 선반에 없다)."""
+        """밀링 소재 창과 같은 묶음 머리글 목록(고해상도 GPU 묶음은 선반에 없다). v3.2.0: 기본은 솔리드 오차만."""
         combo = self.resolution_combo
+        if not SIM_RES_SHOW_ALL:
+            fill_solid_resolution_combo(combo)
+            return
         model = combo.model()
 
         def add_header(text):
@@ -3423,20 +3494,25 @@ class LatheStockDialog(QDialog):
         self._set_resolution_key('자동')
 
     def _resolution_key(self):
-        return normalize_lathe_resolution_key(self.resolution_combo.currentData())
+        key = self.resolution_combo.currentData()
+        return normalize_lathe_resolution_key(key) if SIM_RES_SHOW_ALL else dialog_resolution_key(key)
 
     def _set_resolution_key(self, key):
+        if not SIM_RES_SHOW_ALL:
+            self.resolution_combo.setCurrentIndex(max(0, self.resolution_combo.findData(dialog_resolution_key(key))))
+            return
         idx = self.resolution_combo.findData(normalize_lathe_resolution_key(key))
         if idx >= 0:
             self.resolution_combo.setCurrentIndex(idx)
 
     def _on_resolution_changed(self, _index=None):
         engine, _value = resolution_choice(self._resolution_key())
-        self.quality_combo.setEnabled(engine == 'cpu')      # 품질(빠름·정밀)은 기본 엔진에만 있다
+        self._show_quality(engine == 'cpu')      # 품질(빠름·정밀)은 기본 엔진에만 있다
         if not self._updating:
             self.refresh_status()
 
     _resolution_value = StockDialog._resolution_value
+    _show_quality = StockDialog._show_quality
 
     def _build_spec(self):
         d = {key: spin.value() for key, spin in self.dim_spins.items()}
@@ -3667,6 +3743,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         # 목표 각도를 rotary_speed(°/초) 일정 속도로 따라가고, 걸려 있지 않으면(방향키·클릭 이동) 바로 맞춘다.
         self.table_anim_speed = None
         self.rotary_speed = clamp_rotary_speed(self.settings.value("rotary_speed", ROTARY_SPEED_DEFAULT))
+        self.seq_table_hold = {}          # v3.2.0: 경사면이 풀린 구간에서 테이블이 멈춰 있는 각도(table_hold_angles)
+        self._lathe_cut_seqs = set()      # v3.2.0: 선반 절삭 이동 seq(C축이 재생을 그대로 따른다)
         self._table_goal = None
         self._table_disp = None
         self._table_anim_start = None     # v2.6.7: 일정 속도 회전 — 시작 각도 / 각도 변화량 / 걸리는 시간 / 지난 시간
@@ -5821,6 +5899,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                 antialias=False, glOptions=dict(self._SIM_EDGE_GL_OPTIONS),
             )
             self.gl_view.addItem(self.sim_edge_item)
+            self._apply_table_rotation(getattr(self, 'current_seq', 0))    # v3.2.0: 새로 만든 형상도 지금 각도로
         else:
             self.sim_edge_item.setData(pos=edge_verts)
         self.sim_edge_item.setVisible(self.sim_enabled)
@@ -6610,6 +6689,10 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self.seq_to_table_rot = {}
         self.seq_table_follow = set()     # v2.6.5: 동시 5축 이동 seq(회전이 재생을 그대로 따른다)
         self._table_rot_keys = []
+        self.seq_table_hold = {}
+        self._lathe_cut_seqs = set()
+        table_angles = [0.0, 0.0, 0.0]    # v3.2.0: 지금까지의 지령으로 본 회전축의 실제 각도(A, B, C)
+        table_entries = []
         self._table_goal = None
         self._table_disp = None
         self._table_anim_stop()
@@ -6882,6 +6965,10 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                         modal_values[pos] = add_incremental_word(modal_values[pos], match.group(1))
                     else:
                         modal_values[pos] = match.group(1)
+                    if pos >= 3 and not is_lathe:
+                        word = float(match.group(1))
+                        table_angles[pos - 3] = (
+                            0.0 if mill_ref_return else word + (table_angles[pos - 3] if mill_incremental else 0.0))
             self.modal_state_map[idx] = self.seq_to_modal_state[seq_pos] = tuple(modal_values)
             # v1.7.4: 같은 idx가 서브프로그램 반복으로 여러 번 실행되면
             # 마지막 실행의 seq가 남는다(modal_state_map과 같은 계약).
@@ -7108,6 +7195,11 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                     elif tcp_active:
                         table_rot = (kind, float(modal_values[3]), float(modal_values[4]), float(modal_values[5]))
                         table_c = table_rot[3]
+                    if table_rot is not None:
+                        table_angles[:] = table_rot[1:]
+                    table_entries.append((seq_pos, table_rot, (
+                        kind, table_angles[0] if is_5axis_ac else 0.0, 0.0 if is_5axis_ac else table_angles[1],
+                        table_angles[2])))
                 self.seq_to_table_rot[seq_pos] = table_rot
 
             if not is_lathe:
@@ -7292,6 +7384,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
                     )
                     active_origin = pending_origin.copy()
                     g68_pending = False
+                    if np.allclose(active_matrix, np.eye(3)):
+                        table_angles[:] = (0.0, 0.0, 0.0)      # v3.2.0: 기울지 않은 면으로 인덱스 — 원점으로 돈다
 
             if is_4axis:
                 b_m = b_pattern.search(line_upper)
@@ -7700,6 +7794,12 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             key: value for key, value in self.process_tool_map.items()
             if key in self.tool_paths
         }
+        cut_seqs = {node.get("seq") for nodes in self.tool_paths.values() for node in nodes
+                    if node.get("valid") and node.get("type") != "G00"}
+        if is_lathe:
+            self._lathe_cut_seqs = cut_seqs
+        else:
+            self.seq_table_hold = table_hold_angles(table_entries, cut_seqs)
         self._compute_machining_times(is_lathe)
         self._build_path_items()
         self._refresh_tool_filter()
@@ -7968,9 +8068,9 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         mesh, arrow = self.tool_marker_items[process_key]
         axis = self.line_axis_map.get(self.seq_to_line[seq] if self.seq_to_line else seq, (0.0, 0.0, 1.0))
         # v2.5.9: 테이블 회전 표시 — 공구는 기계 방향에 두고(위치·방향 모두 테이블 회전을 적용), 소재가 돈다.
-        table = self._table_rotation_matrices(seq)
+        table = None if self.is_lathe_mode() else self._table_rotation_matrices(seq)
         if table is not None:
-            pt = table[0] @ np.asarray(pt, dtype=np.float64)
+            pt = self._tool_world_point(seq, pt)
             axis = table[1][:, 2]
         mesh.setTransform(QMatrix4x4(*nc_tool_marker.placement_matrix(pt, axis)))
         mesh.setVisible(True)
@@ -8186,6 +8286,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         회전은 시뮬레이션 커서를 따라 움직이는 동적 트레이스/커서 구에만 건다."""
         for item in items:
             item.resetTransform()
+            item._sp_table_key = None         # 밀링으로 바꾸면 테이블 회전을 다시 건다
             if c_rot:
                 item.rotate(c_rot, 1, 0, 0)
 
@@ -8198,7 +8299,10 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             0.0, 0.0, 0.0, 1.0)
 
     def _table_target_info(self, seq):
-        """seq 시점 회전축 상태 (종류, A, B, C 도). 테이블 회전을 보이지 않는 상황이면 None."""
+        """seq 시점 회전축 상태 (종류, A, B, C 도). 테이블 회전을 보이지 않는 상황이면 None.
+        v3.2.0: 선반은 ('lathe', 0, 0, C) — 공구는 +X에 고정하고 경로·가공 형상이 주축(월드 X) 둘레로 함께 돈다."""
+        if self.is_lathe_mode():
+            return ('lathe', 0.0, 0.0, float(self.seq_to_c_rot.get(seq, 0.0))) if self.pg_match_mode else None
         if (not self.table_rotation_on or not self.pg_match_mode or self.is_lathe_mode()
                 or not self.seq_to_table_rot):
             return None
@@ -8207,7 +8311,18 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         pos = bisect.bisect_right(self._table_rot_keys, seq) - 1
         if pos < 0:
             return None
-        return self.seq_to_table_rot.get(self._table_rot_keys[pos])
+        key = self._table_rot_keys[pos]
+        return self.seq_to_table_rot.get(key) or self.seq_table_hold.get(key)
+
+    def _tool_world_point(self, seq, pt):
+        """v3.2.0: 재생 위치의 공구 끝 좌표 pt를 화면(기계 쪽) 좌표로 옮긴다. 경사면이 풀린 구간의 좌표는
+        이미 기계 쪽 좌표라, 소재가 기운 채 멈춰 있어도 돌리지 않는다."""
+        if self.is_lathe_mode():
+            return lathe_rotate_c(pt, -self.seq_to_c_rot.get(seq, 0.0))
+        table = self._table_rotation_matrices(seq)
+        if table is None or seq in self.seq_table_hold:
+            return pt
+        return table[0] @ np.asarray(pt, dtype=np.float64)
 
     def _table_rotation_matrices(self, seq):
         """v2.5.9: 테이블 회전 표시 — seq 시점의 (소재 회전 3x3, 공구 방향 3x3). 해당 없으면 None.
@@ -8227,6 +8342,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         info = self._table_disp if (self._table_disp is not None and self._table_goal == target) else target
         kind, a_deg, b_deg, c_deg = info
         rot = self._axis_rotation
+        if kind == 'lathe':
+            return rot(0, c_deg), np.eye(3)
         if kind == 'ac':
             return (rot(2, c_deg) @ rot(0, a_deg)).T, np.eye(3)
         if kind == 'bc':
@@ -8246,7 +8363,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             return
         self._table_goal = target
         speed = self.table_anim_speed
-        follow = seq in self.seq_table_follow          # v2.6.5: 동시 5축은 재생을 그대로 따른다
+        follow = seq in self.seq_table_follow or seq in self._lathe_cut_seqs   # v2.6.5: 동시 5축은 재생을 그대로 따른다
         if speed is None or follow:
             self._table_disp = target
             self._table_anim_stop()
@@ -8304,7 +8421,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         """v2.6.7: 이 seq에서 A·B·C 인덱스 회전(G43.4 동시 5축 제외)이 새로 일어나는가.
         재생은 이런 줄에서 한 번 멈추고 회전이 끝난 뒤 이어 간다."""
         seq = int(seq)
-        if seq <= 0 or seq in self.seq_table_follow:
+        if seq <= 0 or seq in self.seq_table_follow or seq in self._lathe_cut_seqs:
             return False
         now = self._table_target_info(seq)
         if now is None:
@@ -8314,7 +8431,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             before = (now[0], 0.0, 0.0, 0.0)             # v2.6.9: 처음 나타나는 회전은 원점(A0 B0 C0)에서 출발
         elif now[0] != before[0]:
             return False
-        return any(abs(now[i] - before[i]) >= 0.05 for i in (1, 2, 3))
+        turn = (now[3] - before[3] + 180.0) % 360.0 - 180.0       # v3.2.0: C는 가까운 쪽으로 도는 양으로 본다
+        return any(abs(d) >= 0.05 for d in (now[1] - before[1], now[2] - before[2], turn))
 
     def set_rotary_speed(self, speed):
         """v2.6.7: A·B·C 회전축 속도(°/초, 5~180, 5 단위). G0 인덱스 회전에만 적용된다."""
@@ -8401,19 +8519,25 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         pt = self.seq_to_coord_map.get(seq)
         if table is None or pt is None or not self.cursor_sphere.visible():
             return
-        sphere_pt = table[0] @ np.asarray(pt, dtype=np.float64)
+        sphere_pt = self._tool_world_point(seq, pt)
         self.cursor_sphere.resetTransform()
         self.cursor_sphere.translate(sphere_pt[0], sphere_pt[1], sphere_pt[2])
 
     def _apply_table_rotation(self, seq):
         """소재 쪽 3D 아이템(툴패스·실시간 트레이스·가공 형상·축 원점 표기)에 테이블 회전을 건다.
-        꺼져 있으면 되돌린다."""
+        꺼져 있으면 되돌린다. v3.2.0: 선반은 실시간 트레이스와 가공 형상만 C축만큼 돈다(축 표기는 기계 좌표)."""
         table = self._table_rotation_matrices(seq)
         key = None if table is None else tuple(round(float(v), 6) for v in table[0].ravel())
-        items = list(self.dynamic_trace_items)
-        items.extend(item for group in self.plot_items.values() for item in group)
-        items.extend((self.sim_mesh_item, self.sim_edge_item, self.sim_surface_item))
-        items.extend(getattr(self, "_axis_items", []))
+        items = [self.sim_mesh_item, self.sim_edge_item, self.sim_surface_item]
+        if self.is_lathe_mode():
+            shown = self.seq_to_c_rot.get(seq, 0.0)
+            if table is not None and self._table_disp is not None:
+                shown = self._table_disp[3]                # G0 인덱스로 천천히 도는 중이면 그 각도
+            self._rotate_gl_items(self.dynamic_trace_items, shown)
+        else:
+            items.extend(self.dynamic_trace_items)
+            items.extend(item for group in self.plot_items.values() for item in group)
+            items.extend(getattr(self, "_axis_items", []))
         matrix = None if table is None else self._mat3_to_qmatrix(table[0])
         axis_changed = False
         for item in items:
@@ -8426,7 +8550,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             item._sp_table_key = key
             axis_changed = axis_changed or item in getattr(self, "_axis_items", [])
         # 축 문자는 GLTextItem이라 변환이 먹지 않는다 — 위치를 직접 돌려 놓는다.
-        self._axis_table_matrix = None if table is None else table[0]
+        self._axis_table_matrix = None if table is None or self.is_lathe_mode() else table[0]
         if axis_changed:
             self._update_axis_lines_live()
 
@@ -8578,8 +8702,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         # 계산하도록 옮겼다(update_visible_paths -> _sim_recompute_for_selection).
 
         # v1.6.6: 선반 C축 회전 시뮬레이션. 밀링에서는 항상 0(변화 없음) —
-        # is_lathe_mode()가 아니면 seq_to_c_rot 자체가 채워지지 않는다.
-        c_rot = self.seq_to_c_rot.get(seq, 0.0) if self.is_lathe_mode() else 0.0
+        # is_lathe_mode()가 아니면 0만 들어 있다(_tool_world_point, _apply_table_rotation).
 
         current_tool = self.seq_to_tool_map.get(seq)
         current_pt = self.seq_to_coord_map.get(seq)
@@ -8587,10 +8710,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             self.cursor_sphere.resetTransform()
             # 커서 구는 회전 성분을 뺀 위치에 둔다 — 화면상 항상 +X 센터
             # (주축 수직 위, M35 Y밀링이면 거기서 Y만큼 오프셋)에 고정된다.
-            sphere_pt = lathe_rotate_c(current_pt, -c_rot) if c_rot else current_pt
-            table = self._table_rotation_matrices(seq)
-            if table is not None:
-                sphere_pt = table[0] @ np.asarray(current_pt, dtype=np.float64)
+            sphere_pt = self._tool_world_point(seq, current_pt)
             self.cursor_sphere.translate(sphere_pt[0], sphere_pt[1], sphere_pt[2])
             self.cursor_sphere.setVisible(True)
         else:
@@ -8618,10 +8738,8 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         # 시작하므로, 매 틱마다 커서 구와 같은 C 역회전을 걸어준다 —
         # 시뮬레이션 진행 중에만 보이는 트레이스라 정적 경로(plot_items)와
         # 달리 항목4의 "공구 고정" 요구가 그대로 적용된다.
-        if self.is_lathe_mode():
-            self._rotate_gl_items(self.dynamic_trace_items, c_rot)
-        else:
-            self._apply_table_rotation(seq)
+        # v3.2.0: 가공 형상도 같은 각도로 함께 돈다(_apply_table_rotation).
+        self._apply_table_rotation(seq)
 
     def elapsed_seconds_at_seq(self, seq):
         """v1.7.6: `elapsed_seconds_at_line()`과 같은 계산을 seq(실행
