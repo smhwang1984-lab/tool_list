@@ -58,7 +58,7 @@ Last updated: 2026-11-05 (NC_Tool_List v2.3.0 — 로컬 v2.2.9(STOCK SIZE)와 G
   - 5축: G69로 경사면이 풀리면 표시 각도를 0으로 되돌려 다음 회전이 0°에서 시작했다. 이제 마지막 A/B/C 각도를 유지한다(`table_hold_angles`). 프로그램에 A0 C0 지령(원점 복귀 포함)이 있으면 그때 0°로 돈다. 경사면 없이 기운 채로 깎는 구간은 예전처럼 세워서 보여 준다.
 - Open source: 변경 없음.
 - 시험: 소재 창 목록·저장값, 선반 소재 회전, 회전 유지, 진행률 시험 추가(`tableHold.test.ts`, `simLayerPreview.test.ts`, `tools/ui_check8.mjs`). 솔리드 골든 `tol_volume`에 0.2 / 0.05 추가.
-- 확인: 안드로이드 475개 통과(전체 실행에서 시간 제한 시험 2건이 걸렸으나 단독 실행은 통과). 데스크톱은 3건 실패, 나머지 통과. `test_startup_recheck_maximizes_a_normal_window`는 v3.1.0 커밋에서도 같음을 확인, 파일 연결 1건과 `test_section_button_cycles_saves_and_follows_the_dialog`는 v3.1.0 때부터 있던 실패. `tests/test_edit_mode.py`는 네 번 중 두 번은 끝까지 통과, 한 번은 저장 실패 알림 줄에서 비정상 종료, 한 번은 멈춤(이번에 고치지 않은 저장 코드, 원인 미확인). 0.2 / 0.05 / 0.005의 급속 경고는 비교한 8개 프로그램에서 같다. `ui_check7`·`ui_check8` 통과. **실제 휴대폰에서는 확인 전이다.**
+- 확인: 안드로이드 475개 통과(전체 실행에서 시간 제한 시험 2건이 걸렸으나 단독 실행은 통과). 데스크톱은 3건 실패, 나머지 통과. `test_startup_recheck_maximizes_a_normal_window`는 v3.1.0 커밋에서도 같음을 확인, 파일 연결 1건과 `test_section_button_cycles_saves_and_follows_the_dialog`는 v3.1.0 때부터 있던 실패. `tests/test_edit_mode.py`는 여섯 번 중 네 번은 끝까지 통과, 한 번은 저장 실패 알림 줄에서 비정상 종료, 한 번은 멈춤(이번에 고치지 않은 저장 코드, 원인 미확인). 0.2 / 0.05 / 0.005의 급속 경고는 비교한 8개 프로그램에서 같다. `ui_check7`·`ui_check8` 통과. **실제 휴대폰에서는 확인 전이다.**
 - Installer/package status: **설치본·APK 생성 완료.** dist exe 실행 15초 확인.
   - `installer/NC_Tool_List_Setup_v3.2.0.exe` SHA-256 49F5B69FE9FB156EE331847C9B84DDDF10F3629FE83A1D076AC0124D4C25629F
   - `tool_list_android/out/SumPath_v2.6.0.apk` SHA-256 7BA34DC2DFB598A792F56825231250EEBB09C8F0E1CBF195A89F5F14100DF2A0
