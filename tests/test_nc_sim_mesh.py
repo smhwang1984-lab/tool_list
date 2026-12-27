@@ -299,6 +299,93 @@ class MeshEngineViewerTests(unittest.TestCase):
         self.assertIsNone(viewer._sim_shown)
         self.assertAlmostEqual(viewer.sim_stock.volume(), whole, places=4)
 
+    def _wait_ahead(self, viewer):
+        import time
+        from PyQt5.QtWidgets import QApplication
+        limit = time.monotonic() + 40
+        while not viewer._sim_ahead.done() and time.monotonic() < limit:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        self.assertTrue(viewer._sim_ahead.done())
+        self.assertFalse(viewer._sim_ahead.failed)
+
+    def test_solid_is_cut_ahead_while_waiting(self):
+        """v3.4.0: 커서가 맨 앞이어도 뒤에서 끝까지 깎아 두고, 어디로 가든 거기서 이어 깎은 형상은 처음부터 깎은 것과 같다."""
+        import nc_viewer_widget as nv
+        viewer, spec = self._viewer()
+        viewer._sim_sync = True
+        viewer.apply_stock_spec(spec, 'mesh:0.1', True)
+        viewer.set_pg_match_mode(True)
+        viewer.set_sim_live_enabled(True)
+        last = viewer.sequence_length() - 1
+        spots, wanted = (last, last // 2, last // 3, last), {}
+        for seq in set(spots):
+            viewer.set_cursor_seq(seq)
+            wanted[seq] = (viewer.sim_stock.volume(), sorted(viewer.sim_stock.rapid_cut_warnings))
+        self.assertIsNone(viewer._sim_ahead)                        # 동기 계산(시험용)에서는 쓰지 않는다
+        viewer.set_cursor_seq(0)
+        viewer._sim_sync = False
+        with mock.patch.object(nv._SimAhead, 'BLOCK_SEC', 0.001), mock.patch.object(nv._SimAhead, 'BLOCK_MIN', 1):
+            viewer.apply_stock_spec(spec, 'mesh:0.1', True)
+            self.assertTrue(viewer.sim_wait())
+            self._wait_ahead(viewer)
+            self.assertAlmostEqual(viewer.sim_stock.volume(), 60 * 60 * 8, delta=200)   # 보이는 소재는 아직 커서 자리
+            for seq in spots:
+                viewer.set_cursor_seq(seq)
+                self.assertTrue(viewer.sim_wait())
+                self.assertEqual(viewer.sim_last_seq, seq)
+                self.assertAlmostEqual(viewer.sim_stock.volume() / wanted[seq][0], 1.0, places=4)
+                self.assertEqual(sorted(viewer.sim_stock.rapid_cut_warnings), wanted[seq][1])
+        ahead = viewer._sim_ahead
+        viewer.clear_stock()
+        self.assertIsNone(viewer._sim_ahead)
+        self.assertFalse(ahead.running())
+
+    def test_ahead_waits_while_the_display_mesh_is_built(self):
+        import threading
+        import nc_viewer_widget as nv
+        ahead = nv._SimAhead.__new__(nv._SimAhead)
+        ahead._go, ahead._run = threading.Event(), 'token'
+        ahead.hold(True)
+        done = threading.Event()
+        threading.Thread(target=lambda: (ahead._stopped('token'), done.set()), daemon=True).start()
+        self.assertFalse(done.wait(0.1))
+        ahead.hold(False)
+        self.assertTrue(done.wait(2.0))
+        self.assertFalse(ahead._stopped('token'))
+        ahead.cancel()
+        self.assertTrue(ahead._stopped('token'))
+
+    def test_ahead_marks_keep_first_and_last_under_the_limit(self):
+        import nc_viewer_widget as nv
+        stock = nm.MeshStock({'X': (0.0, 40.0), 'Y': (0.0, 40.0), 'Z': (-10.0, 0.0)}, tol=0.1)
+        ahead = nv._SimAhead(stock, {}, np.arange(100), [])
+        for seq in range(90):
+            ahead.put(seq, stock)
+        self.assertLessEqual(len(ahead.marks), ahead.MARKS_MAX)
+        self.assertEqual((min(ahead.marks), max(ahead.marks)), (0, 89))
+        self.assertLess(max(np.diff(sorted(ahead.marks))), 5)       # 고르게 남긴다
+        self.assertIsNone(ahead.best(-1))
+        self.assertLessEqual(ahead.best(50)[0], 50)
+        self.assertFalse(ahead.done())
+        ahead.put(99, stock)
+        self.assertTrue(ahead.done())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows만')
+    def test_turning_off_inner_threads_restores_the_cpu_mask(self):
+        import ctypes
+        kernel = ctypes.WinDLL('kernel32')
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.GetProcessAffinityMask.argtypes = (ctypes.c_void_p,) + (ctypes.POINTER(ctypes.c_size_t),) * 2
+
+        def mask():
+            mine, system = ctypes.c_size_t(), ctypes.c_size_t()
+            self.assertTrue(kernel.GetProcessAffinityMask(kernel.GetCurrentProcess(), mine, system))
+            return mine.value
+        before = mask()
+        nm._stop_inner_threads()
+        self.assertEqual(mask(), before)
+
 
 if __name__ == '__main__':
     unittest.main()

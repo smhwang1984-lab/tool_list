@@ -184,7 +184,7 @@ class LatheMeshTests(unittest.TestCase):
         cut(stock, moves, [mill_tool(diameter=6.0, so=20.0)], mill=[True] * n, axes0=axes[:-1], axes1=axes[1:])
         V, _F, _c = stock.to_mesh()
         a = np.degrees(np.arctan2(V[:, 1], V[:, 2]))
-        floor = V[(np.abs(V[:, 0] + 10) < 0.5) & (a > 5) & (a < 85) & (np.hypot(V[:, 1], V[:, 2]) < 15)]
+        floor = V[(np.abs(V[:, 0] + 10) < 2.5) & (a > 5) & (a < 85) & (np.hypot(V[:, 1], V[:, 2]) < 15)]
         self.assertGreater(len(floor), 10)
         self.assertLess(abs(np.hypot(floor[:, 1], floor[:, 2]) - 12.0).max(), 0.0055)
 

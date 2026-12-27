@@ -25,6 +25,12 @@ const LATHE_MESH_SLICE_MS = 600;
 const MESH_CHUNK_MAX = 192;
 /** 목표가 이 시간 동안 그대로일 때만 거친 솔리드 메쉬를 만들어 보낸다(재생 중에는 깎기만 이어 간다) */
 const ROUGH_SETTLE_MS = 250;
+/** 미리 계산(v2.8.0): 프로그램을 이만큼으로 나눈 자리마다 형상을 남긴다 */
+const AHEAD_MARKS = 24;
+/** 솔리드가 재생을 따라가는 동안 미리 계산 한 번의 길이 */
+const AHEAD_SLICE_PLAY_MS = 40;
+/** 재생 중 솔리드가 목표에서 이보다 많이 뒤처졌으면 목표를 쫓지 않고 앞쪽 미리 계산만 이어 간다 */
+const AHEAD_CHASE = 64;
 /** 단계별 계산에서 거친 단계가 차지하는 진행률 */
 const ROUGH_SHARE = 0.3;
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -128,6 +134,15 @@ export class SimEngine {
   private coarseIdx = 0;
   private coarseFrom = 0;
   private coarseChunk = 32;
+  // 미리 계산(원본 v3.4.0 _SimAhead): 목표와 상관없이 끝까지 따로 깎고, 도중 형상을 zoneSnaps / snapshots 에 남긴다
+  private ahead: MeshStock | LatheMeshStock | null = null;
+  private aheadZones: number[] = [];
+  private aheadDone = false;
+  private aheadRunning = false;
+  private aheadChunk = 8;
+  /** 미리 계산이 찾은 급속 경고. 목표가 그 자리에 닿으면 소재로 옮긴다 */
+  private aheadWarn: { src: number | null; seq: number | null }[] = [];
+  private aheadHits = new Map<string, { src: number[]; v: number }>();
   private roughSeq: number | null | undefined = undefined;      // 거친 메쉬를 보낸 목표
   private targetAt = 0;
   private statusId = 0;
@@ -271,7 +286,106 @@ export class SimEngine {
     this.coarse = null;
   }
 
+  private dropAhead(): void {
+    try { this.ahead?.dispose(); } catch { /* 메모리 부족으로 멈춘 WebAssembly 객체 */ }
+    this.ahead = null;
+    this.aheadZones = [];
+  }
+
+  /** 재생 중인가 — 목표가 방금 바뀌었고, 끝까지 기다리는 요청이 아니다 */
+  private playing(): boolean { return this.live && !this.showProgress && performance.now() - this.targetAt < ROUGH_SETTLE_MS; }
+
+  /** 지금까지 깎은 것 중 가장 앞선 데서 이어서 끝까지 미리 깎는다(한 번에 slice ms 안팎). 할 일이 없으면 false */
+  private aheadStep(slice = LATHE_MESH_SLICE_MS / 2): boolean {
+    const stock = this.stock, sp = this.program;
+    if (this.aheadDone || !this.quiet || !sp || !SimEngine.isSolid(stock)) return false;
+    const count = sp.seg.count, mill = stock instanceof MeshStock;
+    try {
+      if (!this.ahead) { this.ahead = stock.twin(); this.aheadZones = mill ? [...this.zones] : [this.cutIdx]; }
+      const a = this.ahead, z = this.aheadZones;
+      const best = (k: number): number => {
+        let at = z[k]!;
+        if (mill) { for (const [pos, list] of this.zoneSnaps) if (pos > at && list[k]) at = pos; } else for (const pos of this.snapshots.keys()) if (pos > at) at = pos;
+        return at;
+      };
+      z.forEach((at, k) => {
+        // 본 계산이 더 앞서 갔으면 거기로 옮긴다
+        const own = mill ? this.zones[k]! : this.cutIdx, snap = best(k);
+        if (Math.max(own, snap) <= at) return;
+        if (own >= snap) { if (a instanceof MeshStock) a.restoreZone(k, (stock as MeshStock).snapshotZone(k)); else a.restore((stock as LatheMeshStock).snapshot()); }
+        else if (a instanceof MeshStock) a.restoreZone(k, this.zoneSnaps.get(snap)![k]!);
+        else a.restore(this.snapshots.get(snap) as ReturnType<LatheMeshStock['snapshot']>);
+        z[k] = Math.max(own, snap);
+      });
+      const k = z.indexOf(Math.min(...z)), from = z[k]!;
+      if (from < count) {
+        const gap = Math.max(1, Math.ceil(count / AHEAD_MARKS));
+        let end = Math.min(count, from + this.aheadChunk, (Math.floor(from / gap) + 1) * gap);
+        const t0 = performance.now();
+        if (a instanceof MeshStock) {
+          const tilted = sp.engine === 'voxel', m = sp as SimProgram;
+          a.cutRange(m.seg, m.tools as never, from, end, tilted ? m.axes0 : null, tilted ? m.axes1 : null, k);
+        } else {
+          const lp = sp as LatheProgram;
+          for (let i = from + 1; i < end; i++) if (lp.mill[i] !== lp.mill[from]) { end = i; break; }
+          a.cutRange(lp, from, end);
+          for (const [key, hit] of a.rapidHits) this.aheadHits.set(key, hit);
+          a.rapidHits.clear();
+        }
+        const ms = performance.now() - t0;
+        this.aheadChunk = ms > slice ? Math.max(1, Math.floor((this.aheadChunk * slice) / ms / 2)) : ms < slice / 4 ? Math.min(MESH_CHUNK_MAX, this.aheadChunk * 2) : this.aheadChunk;
+        this.aheadWarn.push(...a.rapidWarnings.splice(0));
+        z[k] = end;
+        if (end === count || end % gap === 0) this.keepAhead(k, end, end === count);
+      }
+      if (z.every((at) => at === count)) { this.aheadDone = true; this.dropAhead(); }
+      return true;
+    } catch {
+      // 메모리 부족 등 — 미리 계산은 그만둔다. 본 계산도 못 하면 거기서 이유를 알린다
+      this.aheadDone = true;
+      this.dropAhead();
+      return false;
+    }
+  }
+
+  /** 미리 깎은 형상을 pos 자리의 스냅샷으로 남긴다. 마지막 형상은 메모리 상한과 상관없이 남긴다 */
+  private keepAhead(k: number, pos: number, always: boolean): void {
+    const a = this.ahead!;
+    if (a instanceof MeshStock) {
+      const list = this.zoneSnaps.get(pos) ?? [], bytes = a.cellCount() * 60 / REFINE_ZONES;
+      if (list[k] || (!always && this.snapBytes + bytes > SNAPSHOT_MEMORY_BYTES)) return;
+      list[k] = a.snapshotZone(k); this.zoneSnaps.set(pos, list); this.snapBytes += bytes;
+    } else {
+      const bytes = a.cellCount() * 60 + 64;
+      if (this.snapshots.has(pos) || (!always && this.snapBytes + bytes > SNAPSHOT_MEMORY_BYTES)) return;
+      this.snapshots.set(pos, a.snapshot()); this.snapBytes += bytes;
+    }
+  }
+
+  /** 멈췄다: 미리 깎던 것이 목표를 넘지 않았으면 지금 모양 그대로 넘겨준다 */
+  private handOver(want: number): void {
+    if (this.ahead) this.aheadZones.forEach((at, k) => { if (at <= want && at > (this.stock instanceof MeshStock ? this.zones[k]! : this.cutIdx)) this.keepAhead(k, at, true); });
+  }
+
+  /** 미리 깎은 자리 pos 로 건너뛰었다 — 그 앞에서 찾은 급속 경고도 가져온다 */
+  private takeWarnings(pos: number): void {
+    const stock = this.stock, seq = pos > 0 ? this.program!.seg.seq1[pos - 1]! : -1;
+    if (!SimEngine.isSolid(stock)) return;
+    this.aheadWarn = this.aheadWarn.filter((w) => { if (w.seq !== null && w.seq > seq) return true; stock.rapidWarnings.push(w); return false; });
+    if (stock instanceof LatheMeshStock) for (const [key, hit] of this.aheadHits) if (Number(key.split('|')[0]) < pos) { stock.rapidHits.set(key, hit); this.aheadHits.delete(key); }
+  }
+
+  /** 할 일이 없는 동안 미리 깎는다. 새 요청이 오면 본 계산(pump)에 바로 넘긴다 */
+  private async aheadPump(): Promise<void> {
+    if (this.aheadRunning) return;
+    this.aheadRunning = true;
+    // 솔리드가 재생을 따라가고 있으면 다음 목표를 바로 받을 수 있게 잘게 끊는다
+    while (!this.running && this.enabled && this.aheadStep(this.live && performance.now() - this.targetAt < 1000 ? AHEAD_SLICE_PLAY_MS : undefined)) await new Promise<void>((r) => setTimeout(r, 0));
+    this.aheadRunning = false;
+  }
+
   private disposeStock(): void {
+    this.dropAhead();
     this.dropCoarse();
     if (!isGpuStock(this.stock) && !SimEngine.isSolid(this.stock)) return;
     try { this.stock.dispose(); } catch { /* 메모리 부족으로 멈춘 WebAssembly 객체는 놓지 못할 수 있다 */ }
@@ -288,6 +402,8 @@ export class SimEngine {
   }
 
   private resetState(): void {
+    this.dropAhead();
+    this.aheadDone = false; this.aheadWarn = []; this.aheadHits.clear();
     this.snapshots.clear();
     this.snapBytes = 0;
     this.cutIdx = 0;
@@ -393,11 +509,28 @@ export class SimEngine {
       z[k] = best;
       this.dirty = true;
     });
+    const playing = this.playing();
+    if (!playing) this.handOver(want);
+    let jumped = 0;
+    z.forEach((at, k) => {
+      // 앞으로: 미리 깎아 둔 모양이 있으면 거기서 이어 간다
+      let best = at;
+      for (const [pos, list] of this.zoneSnaps) if (pos <= want && pos > best && list[k]) best = pos;
+      if (best === at) return;
+      stock.restoreZone(k, this.zoneSnaps.get(best)![k]!);
+      z[k] = best; jumped = Math.max(jumped, best);
+      this.dirty = true;
+    });
+    if (jumped) this.takeWarnings(jumped);
     if (this.coarse && this.coarseIdx > want) this.dropCoarse();
     this.cutIdx = Math.min(...z);
     if (this.cutIdx === want) { this.dropCoarse(); return true; }
     this.dirty = true;
-    if (!this.coarse && want - this.cutIdx >= REFINE_MIN_SEGMENTS) { this.coarse = stock.coarse(); this.coarseIdx = this.coarseFrom = this.cutIdx; }
+    // 재생 중에는 거친 형상을 볼 일이 없다 — 그 시간에 고른 오차로 앞쪽을 깎아 둔다
+    if (playing) { this.dropCoarse(); if (want - this.cutIdx > AHEAD_CHASE && this.aheadStep()) return false; }
+    // 미리 깎아 둔 것이 3분의 1을 넘으면 거친 단계 없이 바로 끝낸다(거친 단계만큼 완성이 늦어진다)
+    const left = z.reduce((n, at) => n + (want - at), 0) / z.length;
+    if (!playing && !this.coarse && want - this.cutIdx >= REFINE_MIN_SEGMENTS && left > (want * 2) / 3) { this.coarse = stock.coarse(); this.coarseIdx = this.coarseFrom = this.cutIdx; }
     if (this.coarse && this.coarseIdx < want) {
       this.coarseChunk = paced(this.coarseChunk, MESH_CHUNK_MAX, () => { this.coarseIdx = cut(this.coarse!, this.coarseIdx, this.coarseChunk, -1); });
       return false;
@@ -465,6 +598,22 @@ export class SimEngine {
           if (best >= 0) { (stock as { restore(s: unknown): void }).restore(this.snapshots.get(best)); this.cutIdx = best; } else { stock.reset(); this.cutIdx = 0; }
           this.dirty = true;
         }
+        if (stock instanceof LatheMeshStock && this.quiet) {
+          const playing = this.playing();
+          if (!playing) this.handOver(want);
+          let best = this.cutIdx;
+          for (const pos of this.snapshots.keys()) if (pos <= want && pos > best) best = pos;
+          if (best > this.cutIdx) {
+            stock.restore(this.snapshots.get(best) as ReturnType<LatheMeshStock['snapshot']>);
+            this.cutIdx = best; this.dirty = true;
+            this.takeWarnings(best);
+          }
+          if (playing && want - this.cutIdx > AHEAD_CHASE && this.aheadStep()) {
+            if (performance.now() - this.lastStatus > 250) { this.lastStatus = performance.now(); this.postStatus(); }
+            await new Promise<void>((r) => setTimeout(r, 0));
+            continue;
+          }
+        }
         if (this.cutIdx === want) break;
         const snapAt = program.snapPositions;
         const bytes = SimEngine.isSolid(stock) ? stock.cellCount() * 60 + 64 : stock.cellCount() * (stock instanceof VoxelStock || stock instanceof LatheStock || stock instanceof TurnMillStock ? 2 : 6);
@@ -528,6 +677,7 @@ export class SimEngine {
     } finally {
       this.running = false;
       this.ackId = this.targetId;
+      setTimeout(() => void this.aheadPump(), 0);           // 메쉬를 먼저 보내고 나서
     }
     clearTimeout(this.meshTimer);
     const finished = this.showProgress;

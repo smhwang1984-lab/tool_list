@@ -16,7 +16,7 @@ import type { ToolShape } from './toolShape';
 export const LATHE_MAX_SEGMENTS = 1024;
 const TURN_FLUSH = 64;
 const MILL_FLUSH = 128;
-const SLAB_TARGET = 8;
+const SLAB_TARGET = 64;
 const SLAB_MIN_MM = 4;
 const MILL_ROTATE_MAX_DEG = 5;
 export const MILL_RAPID_MIN_VOLUME = 0.05;
@@ -106,7 +106,8 @@ export class LatheMeshStock {
   private pendingTurn: Cut[] = [];
   private pending: Sweep[][] = [];
   private queued = new Set<Sweep>();
-  private readonly held = new Set<{ delete(): void }>();   // 스냅샷이 쥔 객체
+  private shared = false;                                  // twin() — held 는 본래 소재의 것이다
+  private held = new Set<{ delete(): void }>();   // 스냅샷이 쥔 객체
   private readonly boxes: Box[] = [];
   private readonly solids = new Map<ToolShape, ToolSolid>();
   private readonly polys = new Map<LatheTool, Pt[] | null>();
@@ -153,8 +154,7 @@ export class LatheMeshStock {
 
   dispose(): void {
     this.dropState();
-    for (const o of this.held) o.delete();
-    this.held.clear();
+    if (!this.shared) { for (const o of this.held) o.delete(); this.held.clear(); }
     this.solids.clear(); this.polys.clear();
   }
 
@@ -164,6 +164,15 @@ export class LatheMeshStock {
     this.cuts = []; this.idColor = new Map(); this.rapidWarnings = []; this.rapidHits.clear();
     this.milled = false; this.threadCutCount = 0;
     this.touchAll();
+  }
+
+  /** 미리 계산(v2.8.0)용 소재: 스냅샷이 쥔 객체를 이 소재와 함께 쓴다. 이 소재보다 먼저 놓아야 한다 */
+  twin(): LatheMeshStock {
+    const c = new LatheMeshStock(this.m, { z: [this.zlo, this.ztop], r: [this.rMin, this.rMax] }, this.turnmill, this.resolution, this.part);
+    c.held = this.held;
+    c.shared = true;
+    c.restore(this.snapshot());
+    return c;
   }
 
   snapshot(): Snap {

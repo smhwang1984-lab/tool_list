@@ -320,6 +320,7 @@ export class MeshStock {
   rapidWarnings: { src: number | null; seq: number | null }[] = [];
   cutCount = 0;
   private solids = new Map<string, ToolSolid>();
+  private shared = false;                    // twin() — held 는 본래 소재의 것이다
   private held = new Set<MManifold>();       // 스냅샷이 쥐고 있는 타일(지우면 안 된다)
   /** 타일 상자 [x0,y0,z0,x1,y1,z1] × 타일 수 */
   private readonly tb: Float64Array;
@@ -397,6 +398,18 @@ export class MeshStock {
     return c;
   }
 
+  /** 미리 계산(v2.8.0)용 소재: 같은 오차로 따로 깎되 스냅샷 타일과 공구 색은 이 소재와 함께 쓴다. 이 소재보다 먼저 놓아야 한다 */
+  twin(): MeshStock {
+    const c = new MeshStock(this.m, { X: [this.x0, this.x1], Y: [this.y0, this.y1], Z: [this.zlo, this.ztop] }, this.tallTools, this.resolution, this.part);
+    for (const t of c.tiles) t.delete();
+    for (const t of this.tiles) this.held.add(t);
+    c.tiles = [...this.tiles];
+    c.held = this.held;
+    c.idColor = this.idColor;
+    c.shared = true;
+    return c;
+  }
+
   /** 구역 하나의 지금 모양(뒤로 갈 때 쓴다) */
   snapshotZone(zone: number): MManifold[] {
     const out = this.tiles.filter((_, i) => this.zoneOf[i] === zone);
@@ -415,7 +428,7 @@ export class MeshStock {
   }
 
   /** 엔진이 놓을 때 */
-  dispose(): void { for (const t of this.tiles) this.drop(t); for (const t of this.held) t.delete(); this.held.clear(); this.tiles = []; this.raw.clear(); this.solids.clear(); }
+  dispose(): void { for (const t of this.tiles) this.drop(t); if (!this.shared) { for (const t of this.held) t.delete(); this.held.clear(); } this.tiles = []; this.raw.clear(); this.solids.clear(); }
 
   cellCount(): number { let n = 0; for (const t of this.tiles) n += t.numTri(); return n; }
   triangleCount(): number { return this.cellCount(); }

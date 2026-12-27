@@ -315,10 +315,63 @@ def thin_path(P0, P1, groups, keys, tol, A0=None, A1=None, reach=0.0):
     return out
 
 
+def _stop_inner_threads():
+    """Manifold 안의 병렬 처리(TBB)를 끈다(v3.4.0, Windows).
+
+    타일마다 우리 스레드로 나눠 빼므로 불리언 하나를 또 나눌 일이 없다. 그런데 TBB는 작은 불리언마다 CPU 수만큼 스레드를
+    깨워 헛돌린다(new.NC 앞 12,000이동, 1스레드: 55초·CPU 318초 → 32초·CPU 32초, 부피는 같다). TBB는 처음 쓸 때 한 번
+    프로세스가 쓸 수 있는 CPU 수를 읽으므로, 그 순간만 하나로 줄였다가 바로 되돌린다. 실패하면 예전처럼 동작한다."""
+    if _mf is None or os.name != 'nt' or os.environ.get('NC_MESH_INNER_THREADS') == '1':
+        return
+    try:
+        import ctypes
+        kernel = ctypes.WinDLL('kernel32')
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        pointer = ctypes.POINTER(ctypes.c_size_t)
+        kernel.GetProcessAffinityMask.argtypes = (ctypes.c_void_p, pointer, pointer)
+        kernel.SetProcessAffinityMask.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+        process, mine, system = kernel.GetCurrentProcess(), ctypes.c_size_t(), ctypes.c_size_t()
+        if not kernel.GetProcessAffinityMask(process, mine, system) or not mine.value:
+            return
+        kernel.SetProcessAffinityMask(process, mine.value & -mine.value)
+        try:
+            ball = _mf.Manifold.sphere(10.0, 256)
+            (ball - ball.translate([3.0, 0.0, 0.0])).status()
+        finally:
+            kernel.SetProcessAffinityMask(process, mine.value)
+    except Exception:  # noqa: BLE001 - 속도만 달라진다
+        pass
+
+
+_stop_inner_threads()
+
+
+def lower_thread_priority():
+    """지금 스레드가 화면·재생 스레드에 CPU를 양보하게 한다(Windows). 실패해도 계산은 그대로 된다."""
+    try:
+        import ctypes
+        kernel = ctypes.WinDLL('kernel32')
+        kernel.GetCurrentThread.restype = ctypes.c_void_p
+        kernel.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        kernel.SetThreadPriority(kernel.GetCurrentThread(), -1)          # THREAD_PRIORITY_BELOW_NORMAL
+    except (ImportError, AttributeError, OSError):
+        pass
+
+
+def make_pool(tasks, limit=None, low_priority=False):
+    """불리언을 나눠 할 스레드 묶음. 하나면 충분하고 양보할 것도 없으면 None."""
+    workers = max(1, min(tasks, limit or os.cpu_count() or 2))
+    if workers < 2:
+        return None
+    return ThreadPoolExecutor(max_workers=workers, initializer=lower_thread_priority if low_priority else None)
+
+
 class MeshStock:
     """초고정밀 소재 — Manifold 솔리드(타일별) + 면 색 표. ZMapStock과 같은 약속으로 뷰어에 끼운다."""
 
     heavy = True                 # 짧은 계산도 백그라운드 스레드로
+    max_workers = None                 # 불리언 스레드 수 상한(None이면 CPU 수)
+    low_priority = False               # 미리 계산(v3.4.0)이 켠다
     engine_name = 'mesh'
     is_voxel = False
     wants_axes = True            # 뷰어 작업이 경사면/5축 공구 축(axes0/axes1)을 넘겨 준다
@@ -478,8 +531,7 @@ class MeshStock:
     # -- 절삭 ---------------------------------------------------------------
     def _pool_get(self):
         if self._pool is None:
-            workers = max(1, min(len(self.tiles), (os.cpu_count() or 2)))
-            self._pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+            self._pool = make_pool(len(self.tiles), self.max_workers, self.low_priority)
         return self._pool
 
     def _tiles_hit(self, bbox, only=None):

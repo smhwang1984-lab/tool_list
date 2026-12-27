@@ -36,7 +36,7 @@ _mf = nc_sim_mesh._mf
 LATHE_MAX_SEGMENTS = 1024       # 원주 분할 상한(밀링 공구의 160으로는 Ø205에서 0.02 mm가 남는다)
 TURN_FLUSH = 64                 # 선삭 껍질을 이만큼 모아 한 번에 뺀다
 MILL_FLUSH = 128                # 조각 하나에 턴밀 스윕이 이만큼 모이면 모든 조각을 비운다
-SLAB_TARGET = 8                 # Z 방향 구간 수
+SLAB_TARGET = 64                # Z 방향 구간 수(v3.4.0: 8 → 64, 턴밀이 많은 프로그램이 약 2배 빠르고 부피는 같다)
 SLAB_MIN_MM = 4.0
 MILL_ROTATE_MAX_DEG = 5.0       # C축이 도는 선분을 나누는 각도의 상한(공구 반경·깊이로 더 줄인다, _rotate_parts)
 MILL_RAPID_MIN_VOLUME = 0.05    # 턴밀 급속이 이보다 많이(mm³) 깎아야 경고한다(다각형 오차로 스치는 것은 제외)
@@ -101,6 +101,8 @@ class LatheMeshStock:
     is_voxel = False
     heavy = True
     engine_name = 'mesh'
+    max_workers = None
+    low_priority = False
 
     def __init__(self, bounds, turnmill=False, tol=MESH_CHORD_TOL):
         if _mf is None:
@@ -345,8 +347,8 @@ class LatheMeshStock:
         if len(items) < 2:
             return [work(i) for i in items]
         if self._pool is None:
-            self._pool = ThreadPoolExecutor(max_workers=max(1, os.cpu_count() or 2))
-        return list(self._pool.map(work, items))
+            self._pool = nc_sim_mesh.make_pool(4 * SLAB_TARGET, self.max_workers, self.low_priority)
+        return list((self._pool.map if self._pool is not None else map)(work, items))
 
     def _flush_mill(self, which=None):
         if self._pending is None:
@@ -702,14 +704,15 @@ class LatheMeshStock:
             if turned.any():
                 cids[turned] = self._nearest_edge_colors(radius[turned], center[turned, 0])
             # 턴밀로 깎은 면은 조각 경계 평면에 놓여도 진짜 표면이다 — 원래 조각의 면만 경계로 본다
-            on_y = turned & np.all(np.abs(tri[:, :, 1]) < 1e-7, axis=1)
-            on_z = turned & np.all(np.abs(tri[:, :, 2]) < 1e-7, axis=1)
+            # (v3.4.0: 구간이 64개면 경계면이 몇 e-6 mm 어긋난다. 안드로이드와 같은 SEAM_TOL로 본다)
+            on_y = turned & np.all(np.abs(tri[:, :, 1]) < SEAM_TOL, axis=1)
+            on_z = turned & np.all(np.abs(tri[:, :, 2]) < SEAM_TOL, axis=1)
             slab = idx // 4
             seam_x = np.zeros(F.shape[0], dtype=bool)
             if slab > 0:
-                seam_x |= np.all(np.abs(tri[:, :, 0] - self.slab_z[slab]) < 1e-7, axis=1)
+                seam_x |= np.all(np.abs(tri[:, :, 0] - self.slab_z[slab]) < SEAM_TOL, axis=1)
             if slab < len(self.slab_z) - 2:
-                seam_x |= np.all(np.abs(tri[:, :, 0] - self.slab_z[slab + 1]) < 1e-7, axis=1)
+                seam_x |= np.all(np.abs(tri[:, :, 0] - self.slab_z[slab + 1]) < SEAM_TOL, axis=1)
             raw.append((V, F, cids, on_y, on_z, seam_x & turned))
         self._cache['raw'] = raw
         return raw

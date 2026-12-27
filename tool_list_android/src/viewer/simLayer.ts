@@ -17,6 +17,12 @@ import { toolColorForIndex } from './segments';
 
 export type { SimSource } from '../sim/simEngine';
 
+/** 계산 스레드에 보낼 것만 남긴다(v2.8.0). 스레드마다 복사되므로, 줄별 글자·시간·모달 정보까지 보내면 긴 프로그램에서 메모리를 1GB 넘게 쓴다 */
+export function slimSource(source: SimSource): SimSource {
+  const { tool_paths, process_tool_map, line_axis_map, line_lathe_map, line_to_c_rot } = source.res;
+  return { ...source, res: { tool_paths, process_tool_map, line_axis_map, line_lathe_map, line_to_c_rot } as typeof source.res } as SimSource;
+}
+
 export interface SimStatus {
   enabled: boolean;
   live: boolean;
@@ -411,7 +417,8 @@ export function createSimLayer(parent: THREE.Object3D, onChange: () => void, onP
   return {
     setProgram(p, source) {
       program = p;
-      lastSource = source;
+      lastSource = source && slimSource(source);
+      source = lastSource;
       if (bounds && !canMake(program, bounds)) enabled = false;
       sendCpu({ t: 'program', source });
       for (const h of helpers) h.send({ t: 'program', source });          // 두 엔진 모두 같은 프로그램을 가진다(엔진을 바꿔도 다시 보낼 필요가 없게)

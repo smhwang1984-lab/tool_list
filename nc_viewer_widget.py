@@ -4,8 +4,10 @@ import bisect
 import json
 from math import cos, radians, sin, tan
 import re
+import os
 import threading
 import time
+import weakref
 
 import numpy as np
 import pyqtgraph.opengl as gl
@@ -2611,6 +2613,121 @@ class _SimJob:
         return True
 
 
+class _SimAhead:
+    """v3.4.0 미리 계산: 재생과 상관없이 솔리드를 프로그램 끝까지 뒤에서 깎아 두고, 도중 형상(표시점)을 남긴다.
+    재생을 멈추면 뷰어가 그 자리 이하에서 가장 가까운 표시점부터 이어 깎으므로 멈춘 뒤에 할 일이 거의 없다."""
+    BLOCK_SEC = 1.5             # 표시점 간격 — 그만둘 때 버리는 계산도 많아야 이만큼이다
+    BLOCK_MIN, BLOCK_MAX = 32, 4096
+    MARKS_MAX = 64
+
+    def __init__(self, blank, seg, keys, tools):
+        self.blank = blank.clone()
+        self.blank.reset()
+        self.seg, self.keys, self.tools = seg, keys, tools
+        self.last = int(keys[-1])
+        self.marks = {}             # 여기까지 깎은 seq -> (스냅샷, 급속 경고, 앞 표시점과 다른 조각의 바이트)
+        self.gentle = False         # 재생 중 — CPU를 절반만 쓴다
+        self.failed = False
+        self._lock = threading.Lock()
+        self._run = None            # 지금 도는 스레드의 표(바꾸면 그 스레드는 멈춘다)
+        self._go = threading.Event()        # 화면 형상을 만드는 동안 꺼 둔다(파이썬 실행권을 다투지 않게)
+        self._go.set()
+
+    def best(self, seq):
+        """seq 이하에서 가장 뒤 표시점 (seq, 스냅샷, 급속 경고). 없으면 None."""
+        with self._lock:
+            seqs = [s for s in self.marks if s <= seq]
+            return None if not seqs else (max(seqs),) + self.marks[max(seqs)][:2]
+
+    def done(self):
+        return self.failed or self.last in self.marks
+
+    def running(self):
+        return self._run is not None
+
+    def cancel(self):
+        self._run = None
+
+    def hold(self, on):
+        """on이면 다음 이동부터 쉬고, 아니면 이어서 깎는다."""
+        self._go.clear() if on else self._go.set()
+
+    def _stopped(self, token):
+        self._go.wait(10.0)
+        return self._run is not token
+
+    @staticmethod
+    def _tiles(snap):
+        return snap[0] if isinstance(snap[0], list) else snap[2] or []
+
+    def put(self, seq, stock):
+        """seq까지 깎은 소재를 표시점으로 남긴다."""
+        snap = stock.snapshot()
+        with self._lock:
+            before = [s for s in self.marks if s < seq]
+            known = {id(t) for t in self._tiles(self.marks[max(before)][0])} if before else set()
+            size = 60 * sum(t.num_tri() for t in self._tiles(snap) if id(t) not in known)
+            self.marks[seq] = (snap, list(stock.rapid_cut_warnings), size)
+            limit = nc_sim.SIM_SNAPSHOT_MEMORY_MB * 1024 * 1024
+            while len(self.marks) > 2 and (len(self.marks) > self.MARKS_MAX or sum(m[2] for m in self.marks.values()) > limit):
+                order = sorted(self.marks)          # 양옆이 가장 가까운 것부터 버린다(맨 앞·맨 뒤는 남긴다)
+                self.marks.pop(order[min(range(1, len(order) - 1), key=lambda i: order[i + 1] - order[i - 1])])
+
+    def start(self):
+        if self._run is not None or self.done():
+            return
+        self._run = token = object()
+        threading.Thread(target=self._main, args=(token,), name='nc-sim-ahead', daemon=True).start()
+
+    def _main(self, token):
+        nc_sim_mesh.lower_thread_priority()
+        try:
+            self._cut(token)
+        except Exception:  # noqa: BLE001 - 미리 계산은 없어도 된다. 같은 오류는 본 계산이 화면에 알린다
+            self.failed = self.failed or self._run is token
+        finally:
+            if self._run is token:
+                self._run = None
+
+    def _cut(self, token):
+        stock, seg = self.blank.clone(), self.seg
+        stock._solids = {}
+        stock.low_priority = True
+        at = self.best(self.last)
+        if at is not None:
+            stock.restore(at[1])
+            stock.rapid_cut_warnings = list(at[2])
+        a = 0 if at is None else int(np.searchsorted(self.keys, at[0], side='right'))
+        total, block = len(self.keys), 256
+        while a < total and self._run is token:
+            workers = max(1, (os.cpu_count() or 2) // 2) if self.gentle else None
+            if workers != stock.max_workers:
+                stock.max_workers, stock._pool = workers, None
+            # 한 줄에서 나온 선분(원호)은 나누지 않는다
+            b = int(np.searchsorted(self.keys, self.keys[min(a + block, total) - 1], side='right'))
+            started = time.monotonic()
+            if not stock.cut_batch(
+                    seg['p0'][a:b], seg['p1'][a:b], self.tools, seg['slot'][a:b], seg['rapid'][a:b], seg['color'][a:b],
+                    src_lines=seg['src'][a:b], seqs=seg['seq1'][a:b], cancel=lambda: self._stopped(token),
+                    **_solid_cut_extra(stock, seg, a, b)):
+                return
+            spent = time.monotonic() - started
+            block = int(np.clip(block * min(2.0, max(0.5, self.BLOCK_SEC / max(spent, 1e-3))), self.BLOCK_MIN, self.BLOCK_MAX))
+            self.put(int(self.keys[b - 1]), stock)
+            a = b
+
+
+def _solid_cut_extra(stock, seg, a, b):
+    """솔리드 소재의 cut_batch에 더 넘길 값: 경사면/5축은 공구 축, 선반은 나사·턴밀 값(3축은 없음)."""
+    axes = {'axes0': seg['axis0'][a:b], 'axes1': seg['axis1'][a:b]} if 'axis0' in seg else {}
+    if getattr(stock, 'is_lathe', False):
+        extra = {'thread_pitch': seg['thread_pitch'][a:b], 'thread_height': seg['thread_height'][a:b]}
+        if getattr(stock, 'is_turnmill', False):
+            extra.update(axes, mill=seg['mill'][a:b])
+        return extra
+    return axes if bool(np.any(seg['tilt'][a:b])) else {}
+
+
 # ------------------------------------------------------------------------ v2.7.1
 # 해상도 목록은 엔진별 두 묶음이다(시안 승인 2026-11-21). 묶음 안에서 항목을 고르면 엔진도
 # 같이 정해진다.
@@ -4814,6 +4931,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self._sim_shown = None                # 솔리드를 다 채우기 전에 대신 보이는 소재
         self._sim_solid_cost = 0.0
         self._sim_play_speed = 1.0
+        self._sim_ahead = None                # v3.4.0: 솔리드를 끝까지 미리 깎는 작업(_SimAhead)
         self.sim_engine = 'zmap'              # 'zmap'(공구 축 +Z만) / '3d'(경사면·5축 포함)
         self._sim_seq_keys = np.zeros(0, dtype=np.int64)
         self._sim_tool_shapes = {}
@@ -5326,6 +5444,32 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             self._sim_use_solid(pump=False)
         self._sim_target_seq = seq
         self._sim_pump()
+        self._sim_ahead_kick()
+
+    # -- 미리 계산(v3.4.0) -------------------------------------------------------
+    def _sim_ahead_kick(self):
+        """솔리드를 뒤에서 끝까지 깎게 한다. 멈춘 자리의 긴 솔리드 계산이 도는 동안에는 쉰다(같은 일을 두 번 하지 않게)."""
+        seg, solid = self.sim_seg, self._sim_solid_stock()
+        if (self._sim_sync or not self.sim_enabled or seg is None or not len(self._sim_seq_keys)
+                or getattr(solid, 'engine_name', None) != 'mesh'):
+            return
+        ahead = self._sim_ahead
+        if ahead is None or ahead.seg is not seg or ahead.tools is not self._sim_tools:
+            self._sim_drop_ahead()
+            ahead = self._sim_ahead = _SimAhead(solid, seg, self._sim_seq_keys, self._sim_tools)
+            weakref.finalize(self, ahead.cancel)            # 뷰어가 사라지거나 앱이 끝나면 멈춘다
+        ahead.gentle = self._sim_solid is not None
+        job = self._sim_job
+        if (self._sim_solid is None and job is not None
+                and job.end_idx - job.start_idx >= nc_sim_mesh.REFINE_MIN_SEGMENTS):
+            ahead.cancel()
+        else:
+            ahead.start()
+
+    def _sim_drop_ahead(self):
+        if self._sim_ahead is not None:
+            self._sim_ahead.cancel()
+            self._sim_ahead = None
 
     # -- 재생 중 가벼운 형상(v3.3.0) --------------------------------------------
     def _sim_can_go_light(self):
@@ -5374,6 +5518,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         if seq == self.sim_last_seq:
             self._sim_shown = None
             self._sim_request_mesh_refresh(force=True)
+            self._sim_ahead_kick()
         elif seq is not None:
             self._sim_advance_to_seq(seq)
 
@@ -5447,6 +5592,12 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
             else:
                 base.reset()
                 start_seq = -1
+        ahead = self._sim_ahead if self._sim_solid is None and getattr(base, 'engine_name', None) == 'mesh' else None
+        mark = ahead.best(seq) if ahead is not None else None
+        if mark is not None and mark[0] > start_seq:        # v3.4.0: 미리 깎아 둔 형상에서 이어 간다
+            start_seq = mark[0]
+            base.restore(mark[1])
+            base.rapid_cut_warnings = list(mark[2])
         if seg is None:
             start_idx = end_idx = 0
         else:
@@ -5512,6 +5663,7 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self._sim_generation += 1
         if self._sim_job is not None:
             self._sim_job.cancel()
+        self._sim_drop_ahead()
         self._sim_drop_light()
 
     def _sim_on_job_done(self, job):
@@ -5521,10 +5673,13 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         self._sim_job = None
         if self._sim_adopt(job):
             self._sim_request_mesh_refresh()
+            if self._sim_ahead is not None and self._sim_solid is None and job.end_idx > job.start_idx:
+                self._sim_ahead.put(int(self._sim_seq_keys[job.end_idx - 1]), job.stock)
         if job.error:
             self.sim_status_text = '형상 계산 오류: %s' % job.error
         self._sim_set_progress('')
         self._sim_pump()
+        self._sim_ahead_kick()
 
     def _sim_on_progress(self, generation, done, total):
         if generation != self._sim_generation or self._sim_job is None:
@@ -6091,16 +6246,23 @@ class NCViewerWidget(nc_collision_ui.CollisionMixin, QWidget):
         coarse = bool(live and self.sim_live_active() and self._sim_stock_is_voxel())
         if coarse:
             extra['quads_max'] = self.SIM_LIVE_VOXEL_QUADS_MAX
-        if getattr(stock, 'is_lathe', False):
-            verts, faces, colors, edge_verts = stock.display_mesh(
-                self._sim_display_grid_max(), color_map=self._sim_color_map(),
-                mode=self.sim_color_mode, section=self.sim_section_mode, **extra
-            )
-        else:
-            verts, faces, colors, edge_verts = stock.display_mesh(
-                self._sim_display_grid_max(), color_map=self._sim_color_map(),
-                mode=self.sim_color_mode, **extra
-            )
+        ahead = self._sim_ahead
+        if ahead is not None:
+            ahead.hold(True)
+        try:
+            if getattr(stock, 'is_lathe', False):
+                verts, faces, colors, edge_verts = stock.display_mesh(
+                    self._sim_display_grid_max(), color_map=self._sim_color_map(),
+                    mode=self.sim_color_mode, section=self.sim_section_mode, **extra
+                )
+            else:
+                verts, faces, colors, edge_verts = stock.display_mesh(
+                    self._sim_display_grid_max(), color_map=self._sim_color_map(),
+                    mode=self.sim_color_mode, **extra
+                )
+        finally:
+            if ahead is not None:
+                ahead.hold(False)
         self._sim_mesh_coarse_shown = coarse
         meshdata = gl.MeshData(vertexes=verts, faces=faces, vertexColors=colors)
         if self.sim_mesh_item is None:
